@@ -337,6 +337,7 @@ const processClaimedJob = async (
   let uploadHandle = null;
   let archive = null;
   let fatalReason = null;
+  let escalatedForRetry = false;
 
   try {
     // 1. Fetch fresh course/chapter/classes snapshot from DB
@@ -383,10 +384,17 @@ const processClaimedJob = async (
     }, HEARTBEAT_INTERVAL_MS);
     if (typeof heartbeatHandle.unref === 'function') heartbeatHandle.unref();
 
-    // 3. Setup dynamic S3 multipart upload stream (scales partSize with size for ZIP64 without RAM buffering)
+    // 3. Setup dynamic S3 multipart upload stream (bounded SDK RAM + unknown/underestimate part escalation)
+    const escalatedMinPartBytes = Number(job.worker?.escalatedMinPartBytes) || 0;
+    const hasUnknownSizes = (Number(job.stats?.unknownSizeFilesCount) || 0) > 0;
     uploadHandle = createMultipartFn(attemptArchiveKey, 'application/zip', {
       expectedBytes: Number(job.stats?.estimatedBytes) || 0,
+      hasUnknownSizes,
+      escalatedMinPartBytes,
     });
+    const activePartSize = Number(uploadHandle?.partSize) || (16 * 1024 * 1024);
+    const safeMaxPartBytes = Number(uploadHandle?.safeMaxPartBytes) || (64 * 1024 * 1024);
+    const safePartLimitBytes = activePartSize * 9500;
     archive = archiver('zip', { zlib: { level: 1 }, forceZip64: true });
 
     let archiveBytesTotal = 0;
@@ -395,6 +403,13 @@ const processClaimedJob = async (
       highWaterMark: 256 * 1024,
       transform(chunk, encoding, cb) {
         archiveBytesTotal += chunk.length;
+        if (archiveBytesTotal > safePartLimitBytes) {
+          fatalReason = activePartSize < safeMaxPartBytes
+            ? 'PART_LIMIT_ESCALATION_NEEDED'
+            : 'STORAGE_TECHNICAL_PART_CEILING_EXCEEDED';
+          abortController.abort();
+          return cb(new Error('Archive exceeded current multipart part window.'));
+        }
         archiveSha256.update(chunk);
         cb(null, chunk);
       },
@@ -403,7 +418,10 @@ const processClaimedJob = async (
     if (uploadHandle && uploadHandle.donePromise && typeof uploadHandle.donePromise.catch === 'function') {
       uploadHandle.donePromise.catch((upErr) => {
         if (!fatalReason) {
-          fatalReason = `STORAGE_UPLOAD_FAILED: ${sanitizeFailureMessage(upErr)}`;
+          const msg = String(upErr?.message || '');
+          fatalReason = (/exceeded\s+\d+\s+parts/i.test(msg) && activePartSize < safeMaxPartBytes)
+            ? 'PART_LIMIT_ESCALATION_NEEDED'
+            : `STORAGE_UPLOAD_FAILED: ${sanitizeFailureMessage(upErr)}`;
         }
         abortController.abort();
       });
@@ -804,9 +822,39 @@ const processClaimedJob = async (
 
     const isCancelled = fatalReason === 'CANCELLED_BY_ADMIN';
     const isFenced = fatalReason === 'STALE_WORKER_FENCED';
-    const targetStatus = isCancelled ? 'CANCELLED' : 'FAILED';
+    const escalationsUsed = Number(job.worker?.partEscalations || 0);
+    const shouldEscalate = fatalReason === 'PART_LIMIT_ESCALATION_NEEDED' && escalationsUsed < 2 && !isShuttingDown;
+    const targetStatus = shouldEscalate ? 'QUEUED' : (isCancelled ? 'CANCELLED' : 'FAILED');
     const cleanReason = fatalReason || sanitizeFailureMessage(err);
     const now = new Date();
+
+    if (!isFenced && shouldEscalate) {
+      const nextPartBytes = Math.min(
+        Number(uploadHandle?.safeMaxPartBytes) || (64 * 1024 * 1024),
+        (Number(uploadHandle?.partSize) || (16 * 1024 * 1024)) * 2
+      );
+      const escOps = {
+        $set: {
+          status: 'QUEUED',
+          failureReason: null,
+          updatedAt: now,
+          'worker.attemptId': null,
+          'worker.slotId': null,
+          'worker.leaseExpiresAt': null,
+          'worker.escalatedMinPartBytes': nextPartBytes,
+        },
+        $inc: { 'worker.partEscalations': 1 },
+      };
+      if (delAttempt?.deleted) {
+        escOps.$pull = { 'storage.pendingCleanupKeys': attemptArchiveKey };
+      }
+      await jobsCol.findOneAndUpdate(
+        { _id: job._id, status: 'PROCESSING', 'worker.attemptId': attemptId },
+        escOps
+      ).catch(() => {});
+      escalatedForRetry = true;
+      return { status: 'ESCALATED_REQUEUED', escalatedMinPartBytes: nextPartBytes };
+    }
 
     if (!isFenced) {
       const updateOps = {
@@ -851,7 +899,9 @@ const processClaimedJob = async (
   } finally {
     if (heartbeatHandle) clearInterval(heartbeatHandle);
     activeAttemptContexts.delete(attemptId);
-    await downloadHelper.releasePerAdminQuotaSlot(database, job.requestedBy?.adminId, job._id);
+    if (!escalatedForRetry) {
+      await downloadHelper.releasePerAdminQuotaSlot(database, job.requestedBy?.adminId, job._id);
+    }
   }
 };
 

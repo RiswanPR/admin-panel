@@ -348,33 +348,55 @@ const getSignedS3DownloadUrl = async (
 };
 
 const AWS_S3_MIN_PART_BYTES = 16 * 1024 * 1024; // 16 MiB baseline
+const AWS_S3_UNKNOWN_SIZE_PART_BYTES = 32 * 1024 * 1024; // 32 MiB baseline when file sizes are unknown
+const AWS_S3_DEFAULT_SAFE_MAX_PART_BYTES = 64 * 1024 * 1024; // Keeps SDK buffers <=128 MiB under queueSize=1 on 2 GB EC2 hosts
 const AWS_S3_MAX_PART_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB AWS technical part ceiling
 const AWS_S3_MAX_PARTS = 10000;
-const AWS_S3_TARGET_PARTS = 8000; // Safety margin below 10,000 AWS part ceiling
+const AWS_S3_TARGET_PARTS = 7500; // Margin below 10,000 AWS part ceiling
 const AWS_S3_MAX_OBJECT_BYTES = 5 * 1024 * 1024 * 1024 * 1024; // 5 TiB AWS single-object ceiling
 
 /**
- * Dynamically size S3 multipart upload parameters for archives of any size while keeping
- * memory bounded (~32-64 MiB normal, single in-flight buffer on very large parts) and
- * respecting AWS S3's 10,000-part limit without imposing arbitrary GB limits.
+ * Dynamically size S3 multipart upload parameters based on @aws-sdk/lib-storage buffering:
+ * Upload accumulates chunks into full `partSize` Buffers per concurrent `queueSize` (~(queueSize+1)*partSize RAM).
+ * Uses `queueSize = 1` above 16 MiB and caps `partSize` at `safeMaxPartBytes` (64 MiB default) so EC2 hosts
+ * never OOM, while supporting up to ~625 GiB at safe default RAM and automatic part escalation on underestimates.
  */
-const calculateDynamicMultipartConfig = (expectedBytes = 0) => {
-  const est = Number(expectedBytes);
-  let partSize = AWS_S3_MIN_PART_BYTES;
+const calculateDynamicMultipartConfig = (input = 0) => {
+  const opts = typeof input === 'object' && input !== null
+    ? input
+    : { expectedBytes: input };
 
-  if (Number.isFinite(est) && est > AWS_S3_TARGET_PARTS * AWS_S3_MIN_PART_BYTES) {
-    // 15% ZIP framing/expansion margin so part count remains well below 10,000
-    const rawRequired = Math.ceil((est * 1.15) / AWS_S3_TARGET_PARTS);
+  const est = Number(opts.expectedBytes) || 0;
+  const hasUnknownSizes = Boolean(opts.hasUnknownSizes);
+  const escalatedMin = Number(opts.escalatedMinPartBytes) || 0;
+  const configuredCap = Number(process.env.S3_MULTIPART_MAX_PART_BYTES);
+  const safeMaxPartBytes = Number.isFinite(configuredCap) && configuredCap >= AWS_S3_MIN_PART_BYTES
+    ? Math.min(AWS_S3_MAX_PART_BYTES, configuredCap)
+    : AWS_S3_DEFAULT_SAFE_MAX_PART_BYTES;
+
+  let partSize = (hasUnknownSizes || est <= 0)
+    ? AWS_S3_UNKNOWN_SIZE_PART_BYTES
+    : AWS_S3_MIN_PART_BYTES;
+
+  if (est > AWS_S3_TARGET_PARTS * AWS_S3_MIN_PART_BYTES) {
+    const rawRequired = Math.ceil((est * 1.25) / AWS_S3_TARGET_PARTS);
     const eightMiB = 8 * 1024 * 1024;
-    partSize = Math.ceil(rawRequired / eightMiB) * eightMiB;
-    partSize = Math.max(AWS_S3_MIN_PART_BYTES, Math.min(AWS_S3_MAX_PART_BYTES, partSize));
+    partSize = Math.max(partSize, Math.ceil(rawRequired / eightMiB) * eightMiB);
   }
 
-  // Bound active RAM: allow queueSize=2 for <=32 MiB parts, drop to queueSize=1 on large parts
-  const queueSize = partSize <= 32 * 1024 * 1024 ? 2 : 1;
+  if (escalatedMin > 0) {
+    partSize = Math.max(partSize, escalatedMin);
+  }
+
+  partSize = Math.max(AWS_S3_MIN_PART_BYTES, Math.min(safeMaxPartBytes, partSize));
+
+  // Strictly bound active SDK Buffer copies in RAM:
+  // queueSize=1 caps active SDK Buffers to <= (1+1)*partSize (<= 128 MiB at 64 MiB parts)
+  const queueSize = partSize <= AWS_S3_MIN_PART_BYTES ? 2 : 1;
   return {
     partSize,
     queueSize,
+    safeMaxPartBytes,
     maxEstimatedCapacityBytes: partSize * AWS_S3_MAX_PARTS,
     awsMaxObjectBytes: AWS_S3_MAX_OBJECT_BYTES,
   };
@@ -382,12 +404,19 @@ const calculateDynamicMultipartConfig = (expectedBytes = 0) => {
 
 /**
  * Create a bounded multipart upload stream backed by PassThrough -> S3 Upload.
- * Dynamically adapts S3 partSize for arbitrarily large archives and never buffers complete files.
+ * Dynamically adapts S3 partSize cleanly within EC2 RAM limits.
  */
 const createS3MultipartUploadStream = (
   destKey,
   contentType = 'application/zip',
-  { expectedBytes = 0, partSize, queueSize, highWaterMark = 256 * 1024 } = {}
+  {
+    expectedBytes = 0,
+    hasUnknownSizes = false,
+    escalatedMinPartBytes = 0,
+    partSize,
+    queueSize,
+    highWaterMark = 256 * 1024,
+  } = {}
 ) => {
   if (!bucketName) {
     throw new Error('AWS_S3_BUCKET_NAME is not configured.');
@@ -397,12 +426,12 @@ const createS3MultipartUploadStream = (
     throw new Error('Invalid destination S3 archive key.');
   }
 
-  const dynamic = calculateDynamicMultipartConfig(expectedBytes);
+  const dynamic = calculateDynamicMultipartConfig({ expectedBytes, hasUnknownSizes, escalatedMinPartBytes });
   const resolvedPartSize = Number.isFinite(Number(partSize)) && Number(partSize) >= 5 * 1024 * 1024
     ? Math.min(AWS_S3_MAX_PART_BYTES, Number(partSize))
     : dynamic.partSize;
   const resolvedQueueSize = Number.isFinite(Number(queueSize)) && Number(queueSize) >= 1
-    ? Math.min(4, Number(queueSize))
+    ? Math.min(2, Number(queueSize))
     : dynamic.queueSize;
 
   const passThrough = new PassThrough({ highWaterMark });
@@ -440,7 +469,16 @@ const createS3MultipartUploadStream = (
     }
   };
 
-  return { passThrough, donePromise, abort, key, bucket: bucketName, partSize: resolvedPartSize, queueSize: resolvedQueueSize };
+  return {
+    passThrough,
+    donePromise,
+    abort,
+    key,
+    bucket: bucketName,
+    partSize: resolvedPartSize,
+    queueSize: resolvedQueueSize,
+    safeMaxPartBytes: dynamic.safeMaxPartBytes,
+  };
 };
 
 /**

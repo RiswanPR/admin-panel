@@ -1420,21 +1420,27 @@ describe('Super Admin Class & Chapter Download System (Phase 2)', () => {
     }
   });
 
-  test('Unlimited archive sizes accepted without arbitrary caps; dynamic S3 multipart scaling & storage failure cleanup', async () => {
+  test('Unlimited archive sizes accepted without arbitrary caps; bounded-RAM S3 multipart scaling & unknown-size escalation', async () => {
     const s3Storage = require('../config/s3-storage');
-    // Verify dynamic multipart sizing never imposes arbitrary 2/10/50 GiB ceilings and respects AWS 10,000-part limit
-    const smallCfg = s3Storage.calculateDynamicMultipartConfig(2 * 1024 ** 3); // 2 GiB
+    // 1. Small known archive -> 16 MiB parts, queueSize=2 (<=48 MiB active SDK buffers)
+    const smallCfg = s3Storage.calculateDynamicMultipartConfig({ expectedBytes: 2 * 1024 ** 3 });
     assert.strictEqual(smallCfg.partSize, 16 * 1024 * 1024);
     assert.strictEqual(smallCfg.queueSize, 2);
 
-    const large150GiBCfg = s3Storage.calculateDynamicMultipartConfig(150 * 1024 ** 3); // 150 GiB (> 16 MiB * 10000!)
-    assert.ok(large150GiBCfg.partSize > 16 * 1024 * 1024);
-    assert.ok(large150GiBCfg.maxEstimatedCapacityBytes >= 150 * 1024 ** 3 * 1.15);
+    // 2. Unknown size -> 32 MiB baseline parts, queueSize=1 (<=64 MiB active SDK buffers, ~312.5 GiB part headroom)
+    const unknownCfg = s3Storage.calculateDynamicMultipartConfig({ expectedBytes: 0, hasUnknownSizes: true });
+    assert.strictEqual(unknownCfg.partSize, 32 * 1024 * 1024);
+    assert.strictEqual(unknownCfg.queueSize, 1);
 
-    const twoTiBCfg = s3Storage.calculateDynamicMultipartConfig(2 * 1024 ** 4); // 2 TiB
-    assert.ok(twoTiBCfg.partSize >= 256 * 1024 * 1024);
-    assert.strictEqual(twoTiBCfg.queueSize, 1); // Tightly bound RAM for large parts
-    assert.ok(twoTiBCfg.maxEstimatedCapacityBytes >= 2 * 1024 ** 4);
+    // 3. Large 150 GiB estimate -> scaled partSize (>16 MiB) with queueSize=1
+    const large150GiBCfg = s3Storage.calculateDynamicMultipartConfig({ expectedBytes: 150 * 1024 ** 3 });
+    assert.ok(large150GiBCfg.partSize > 16 * 1024 * 1024);
+    assert.strictEqual(large150GiBCfg.queueSize, 1);
+
+    // 4. Multi-TiB estimate -> capped at safeMaxPartBytes (64 MiB default) & queueSize=1 so EC2 RAM cannot OOM
+    const twoTiBCfg = s3Storage.calculateDynamicMultipartConfig({ expectedBytes: 2 * 1024 ** 4 });
+    assert.strictEqual(twoTiBCfg.partSize, twoTiBCfg.safeMaxPartBytes);
+    assert.strictEqual(twoTiBCfg.queueSize, 1);
 
     // Job creation MUST NOT reject a 150 GiB estimated download
     const suId = new ObjectId();
