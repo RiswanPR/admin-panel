@@ -35,7 +35,6 @@ const isDownloadsEnabled = () =>
 const getLimitsConfig = () => ({
   maxGlobalJobs: Math.max(1, Number(process.env.MAX_GLOBAL_DOWNLOAD_JOBS) || 1),
   maxPerAdminActiveJobs: Math.max(1, Number(process.env.MAX_PER_ADMIN_ACTIVE_DOWNLOAD_JOBS) || 2),
-  maxArchiveBytes: Math.max(1024 * 1024, Number(process.env.MAX_ARCHIVE_BYTES) || 2147483648), // 2 GiB safe launch limit
   archiveTtlHours: Math.max(1, Number(process.env.DOWNLOAD_ARCHIVE_TTL_HOURS) || 24),
   signedUrlTtlSeconds: Math.max(30, Math.min(900, Number(process.env.DOWNLOAD_SIGNED_URL_TTL_SECONDS) || 120)),
   archiveVdoOriginals: String(process.env.ARCHIVE_VDOCIPHER_ORIGINALS_TO_S3 || 'false').trim().toLowerCase() === 'true',
@@ -369,8 +368,6 @@ const buildDownloadPreflight = async (
       unknownSizeFilesCount,
       hasUnknownSizes,
       estimatedHuman,
-      maxArchiveBytes: limits.maxArchiveBytes,
-      exceedsMaxSize: knownEstimatedBytes > limits.maxArchiveBytes,
       partialArchiveRequired: availableFiles > 0 && unavailableFiles > 0,
       hasDownloadableAssets: availableFiles > 0,
     },
@@ -714,13 +711,6 @@ const createDownloadJob = async (
     const err = new Error('No downloadable files are available for the selected scope and options.');
     err.statusCode = 400;
     err.code = 'EMPTY_DOWNLOAD';
-    throw err;
-  }
-
-  if (preflight.summary.knownEstimatedBytes > limits.maxArchiveBytes) {
-    const err = new Error(`Estimated package size (${preflight.summary.estimatedHuman}) exceeds configured archive limit (${formatBytesHuman(limits.maxArchiveBytes)}).`);
-    err.statusCode = 400;
-    err.code = 'ARCHIVE_SIZE_LIMIT_EXCEEDED';
     throw err;
   }
 
@@ -1201,11 +1191,6 @@ const retryDownloadJob = async (jobId, actor, req = null, deps = {}) => {
   const limits = getLimitsConfig();
   if (!preflight.summary.hasDownloadableAssets) {
     const err = new Error('No downloadable files currently remain for this selection.');
-    err.statusCode = 400;
-    throw err;
-  }
-  if (preflight.summary.knownEstimatedBytes > limits.maxArchiveBytes) {
-    const err = new Error('Estimated archive size exceeds configured limit.');
     err.statusCode = 400;
     throw err;
   }

@@ -15,7 +15,7 @@
 | **Final Automated & Live Runtime Suites (`06`)** | **PASS** | `admin-panel`: **166 node:test + 6 email assertions** (`0` fail). `user-panel-zeitnah/backend`: **100 / 100 course tests** + `tsc` + `nest build` (`0` fail). Real MongoDB **9/9 concurrency**, real `bin/www` `SIGINT` process reload (**exit 0**, `200 -> 503`), and Chromium Playwright + 6-role RBAC passed. |
 | **Staging AWS S3 Cloud Validation (`04`)** | **BLOCKED** | No isolated staging S3 bucket, non-production AWS profile, or AWS CLI exists in this local environment. Production S3 bucket was strictly left untouched. |
 | **VdoCipher Original Export Probe (`04`)** | **BLOCKED** | No dedicated `STAGING_VDOCIPHER_VIDEO_ID` staging asset configured. Safe `UNAVAILABLE` / `PARTIAL` behavior retained with `ARCHIVE_VDOCIPHER_ORIGINALS_TO_S3=false`; S3-only downloads remain unblocked. |
-| **>4 GiB Live S3 Cloud Archive Test (`04`)** | **NOT EXECUTED** | Awaits staging S3 access and explicit resource/egress approval. Launch limit lowered conservatively to **`MAX_ARCHIVE_BYTES=2147483648` (2 GiB)** and **`MAX_GLOBAL_DOWNLOAD_JOBS=1`**. |
+| **>4 GiB Live S3 Cloud Archive Test (`04`)** | **NOT EXECUTED** | Awaits staging S3 access and explicit resource/egress approval. Application enforces **zero** arbitrary archive size limits (supports unlimited ZIP64 streaming + dynamic S3 multipart sizing up to AWS S3's 5 TiB / 10,000-part technical ceilings while keeping concurrency at `MAX_GLOBAL_DOWNLOAD_JOBS=1` and bounded stream buffers). |
 
 ---
 

@@ -174,10 +174,7 @@
 
       var partialNotice = getEl('znDlPartialNotice');
       var partialText = getEl('znDlPartialText');
-      if (pf.summary?.exceedsMaxSize) {
-        partialNotice.classList.remove('d-none');
-        partialText.textContent = 'Selected archive exceeds the maximum size limit. Uncheck videos or download classes individually.';
-      } else if ((pf.summary?.unavailableFiles || 0) > 0 && (pf.summary?.availableFiles || 0) > 0) {
+      if ((pf.summary?.unavailableFiles || 0) > 0 && (pf.summary?.availableFiles || 0) > 0) {
         partialNotice.classList.remove('d-none');
         partialText.textContent = pf.summary.unavailableFiles + ' asset(s) (e.g., DRM-protected videos) cannot be exported and will be listed as UNAVAILABLE inside manifest.json.';
       } else if ((pf.summary?.availableFiles || 0) === 0) {
@@ -246,7 +243,7 @@
         unWrap.classList.add('d-none');
       }
 
-      prepBtn.disabled = !(pf.summary?.hasDownloadableAssets && !pf.summary?.exceedsMaxSize);
+      prepBtn.disabled = !pf.summary?.hasDownloadableAssets;
       loading.classList.add('d-none');
       content.classList.remove('d-none');
     } catch (err) {

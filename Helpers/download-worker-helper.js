@@ -383,8 +383,10 @@ const processClaimedJob = async (
     }, HEARTBEAT_INTERVAL_MS);
     if (typeof heartbeatHandle.unref === 'function') heartbeatHandle.unref();
 
-    // 3. Setup S3 multipart upload stream + ZIP64 archiver + byte counter/hash
-    uploadHandle = createMultipartFn(attemptArchiveKey, 'application/zip');
+    // 3. Setup dynamic S3 multipart upload stream (scales partSize with size for ZIP64 without RAM buffering)
+    uploadHandle = createMultipartFn(attemptArchiveKey, 'application/zip', {
+      expectedBytes: Number(job.stats?.estimatedBytes) || 0,
+    });
     archive = archiver('zip', { zlib: { level: 1 }, forceZip64: true });
 
     let archiveBytesTotal = 0;
@@ -393,15 +395,19 @@ const processClaimedJob = async (
       highWaterMark: 256 * 1024,
       transform(chunk, encoding, cb) {
         archiveBytesTotal += chunk.length;
-        if (archiveBytesTotal > limits.maxArchiveBytes) {
-          fatalReason = 'ARCHIVE_SIZE_LIMIT_EXCEEDED';
-          abortController.abort();
-          return cb(new Error('Actual generated archive exceeds maximum allowed size limit.'));
-        }
         archiveSha256.update(chunk);
         cb(null, chunk);
       },
     });
+
+    if (uploadHandle && uploadHandle.donePromise && typeof uploadHandle.donePromise.catch === 'function') {
+      uploadHandle.donePromise.catch((upErr) => {
+        if (!fatalReason) {
+          fatalReason = `STORAGE_UPLOAD_FAILED: ${sanitizeFailureMessage(upErr)}`;
+        }
+        abortController.abort();
+      });
+    }
 
     archive.on('error', (err) => {
       if (!fatalReason) fatalReason = sanitizeFailureMessage(err);
@@ -412,6 +418,13 @@ const processClaimedJob = async (
       if (!fatalReason) fatalReason = sanitizeFailureMessage(err);
       abortController.abort();
     });
+
+    if (uploadHandle && uploadHandle.passThrough) {
+      uploadHandle.passThrough.on('error', (err) => {
+        if (!fatalReason) fatalReason = `STORAGE_STREAM_FAILED: ${sanitizeFailureMessage(err)}`;
+        abortController.abort();
+      });
+    }
 
     archive.pipe(outputCounter).pipe(uploadHandle.passThrough);
 

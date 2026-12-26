@@ -426,7 +426,6 @@ describe('Super Admin Class & Chapter Download System (Phase 2)', () => {
     process.env.ENABLE_SUPERADMIN_DOWNLOADS = 'true';
     process.env.MAX_GLOBAL_DOWNLOAD_JOBS = '2';
     process.env.MAX_PER_ADMIN_ACTIVE_DOWNLOAD_JOBS = '2';
-    process.env.MAX_ARCHIVE_BYTES = '53687091200';
     process.env.DOWNLOAD_ARCHIVE_TTL_HOURS = '24';
     process.env.DOWNLOAD_SIGNED_URL_TTL_SECONDS = '120';
     process.env.ARCHIVE_VDOCIPHER_ORIGINALS_TO_S3 = 'false';
@@ -1319,7 +1318,7 @@ describe('Super Admin Class & Chapter Download System (Phase 2)', () => {
           summary: { activeCount: 0, readyCount: 0, partialCount: 1, failedCount: 0 },
           pagination: { page: 1, totalPages: 1, total: 1 },
           filters: { status: 'all' },
-          limits: { maxArchiveHuman: '50.00 GB', archiveTtlHours: 24 },
+          limits: { archiveTtlHours: 24 },
         },
         expectTrue: ['znDownloadConfigModal', 'DL-20261226-AAA111', '/admin/downloads'],
       },
@@ -1421,49 +1420,78 @@ describe('Super Admin Class & Chapter Download System (Phase 2)', () => {
     }
   });
 
-  test('Archive size overflow aborts cleanly mid-stream without publishing oversized ZIP', async () => {
+  test('Unlimited archive sizes accepted without arbitrary caps; dynamic S3 multipart scaling & storage failure cleanup', async () => {
+    const s3Storage = require('../config/s3-storage');
+    // Verify dynamic multipart sizing never imposes arbitrary 2/10/50 GiB ceilings and respects AWS 10,000-part limit
+    const smallCfg = s3Storage.calculateDynamicMultipartConfig(2 * 1024 ** 3); // 2 GiB
+    assert.strictEqual(smallCfg.partSize, 16 * 1024 * 1024);
+    assert.strictEqual(smallCfg.queueSize, 2);
+
+    const large150GiBCfg = s3Storage.calculateDynamicMultipartConfig(150 * 1024 ** 3); // 150 GiB (> 16 MiB * 10000!)
+    assert.ok(large150GiBCfg.partSize > 16 * 1024 * 1024);
+    assert.ok(large150GiBCfg.maxEstimatedCapacityBytes >= 150 * 1024 ** 3 * 1.15);
+
+    const twoTiBCfg = s3Storage.calculateDynamicMultipartConfig(2 * 1024 ** 4); // 2 TiB
+    assert.ok(twoTiBCfg.partSize >= 256 * 1024 * 1024);
+    assert.strictEqual(twoTiBCfg.queueSize, 1); // Tightly bound RAM for large parts
+    assert.ok(twoTiBCfg.maxEstimatedCapacityBytes >= 2 * 1024 ** 4);
+
+    // Job creation MUST NOT reject a 150 GiB estimated download
     const suId = new ObjectId();
     const courseId = new ObjectId();
     const actor = { _id: suId, Name: 'SU', Email: 'su@zeitnah.test', role: 'superuser' };
     await mockDb.collection(collection.ADMIN_COLLECTION).insertOne({ _id: suId, role: 'superuser', status: 'active' });
     await mockDb.collection(collection.COURSE_COLLECTION).insertOne({
       _id: courseId,
-      name: 'Oversize Check',
+      name: 'Massive Multi-Hundred-GB Course',
       type: 'online',
       chapters: [
         {
-          uniqueCode: 'CH-OVR',
-          title: 'Over',
+          uniqueCode: 'CH-UNLIM',
+          title: 'Unlimited',
           order: 1,
           classes: [
-            { _id: new ObjectId(), title: 'Big', order: 1, videoSource: 's3', videoUrl: 'classes/videos/big.mp4', exercises: [] },
+            { _id: new ObjectId(), title: 'Huge Asset', order: 1, videoSource: 's3', videoUrl: 'classes/videos/huge.mp4', exercises: [] },
           ],
         },
       ],
     });
 
-    process.env.MAX_ARCHIVE_BYTES = String(2 * 1024 * 1024); // 2 MB limit
-    await downloadHelper.createDownloadJob(
-      { scope: 'chapter', courseId: String(courseId), chapterCode: 'CH-OVR', actor },
-      { headFn: async (key) => ({ exists: true, key, sizeBytes: 1024 * 1024 }) } // Preflight thinks 1 MB
+    const preflight = await downloadHelper.buildDownloadPreflight(
+      { scope: 'chapter', courseId: String(courseId), chapterCode: 'CH-UNLIM' },
+      { headFn: async (key) => ({ exists: true, key, sizeBytes: 150 * 1024 ** 3 }) }
     );
+    assert.strictEqual(preflight.summary.knownEstimatedBytes, 150 * 1024 ** 3);
+    assert.strictEqual(preflight.summary.exceedsMaxSize, undefined);
 
-    // Worker stream actually yields 3 MB -> mid-stream counter aborts with ARCHIVE_SIZE_LIMIT_EXCEEDED!
+    const created = await downloadHelper.createDownloadJob(
+      { scope: 'chapter', courseId: String(courseId), chapterCode: 'CH-UNLIM', actor },
+      { headFn: async (key) => ({ exists: true, key, sizeBytes: 150 * 1024 ** 3 }) }
+    );
+    assert.strictEqual(created.job.status, 'QUEUED');
+
+    // Verify dynamic expectedBytes passed to createMultipartFn AND storage upload rejection aborts/cleans cleanly
+    let observedExpectedBytes = 0;
     let aborted = false;
     let deleted = false;
     const res = await workerHelper.pollAndProcessNextJob({
       database: mockDb,
       headFn: async (key) => ({ exists: true, key, sizeBytes: 3 * 1024 * 1024 }),
       getStreamFn: async () => ({ stream: Readable.from(Buffer.alloc(3 * 1024 * 1024, 0x42)), contentLength: 3 * 1024 * 1024 }),
-      createMultipartFn: (key) => {
+      createMultipartFn: (key, ct, opts) => {
+        observedExpectedBytes = opts?.expectedBytes || 0;
         const pt = new PassThrough();
         pt.resume();
-        return { passThrough: pt, donePromise: new Promise(() => {}), abort: async () => { aborted = true; pt.destroy(); }, key };
+        const donePromise = new Promise((_, reject) => {
+          setTimeout(() => reject(new Error('EntityTooLarge: Storage backend rejected upload')), 25);
+        });
+        return { passThrough: pt, donePromise, abort: async () => { aborted = true; pt.destroy(); }, key };
       },
       deleteArchiveFn: async () => { deleted = true; return { deleted: true }; },
     });
+    assert.strictEqual(observedExpectedBytes, 150 * 1024 ** 3);
     assert.strictEqual(res.status, 'FAILED');
-    assert.strictEqual(res.reason, 'ARCHIVE_SIZE_LIMIT_EXCEEDED');
+    assert.ok(String(res.reason).includes('STORAGE_UPLOAD_FAILED'));
     assert.strictEqual(aborted, true);
     assert.strictEqual(deleted, true);
   });

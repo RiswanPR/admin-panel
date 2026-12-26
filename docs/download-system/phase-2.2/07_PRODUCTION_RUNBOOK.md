@@ -24,11 +24,11 @@ DOWNLOAD_SIGNED_URL_TTL_SECONDS=120
 DOWNLOAD_ARCHIVE_TTL_HOURS=24
 MAX_GLOBAL_DOWNLOAD_JOBS=1
 MAX_PER_ADMIN_ACTIVE_DOWNLOAD_JOBS=2
-MAX_ARCHIVE_BYTES=2147483648
+# No application-level archive size cap (unlimited ZIP64 + dynamic S3 multipart sizing up to AWS 5 TiB object / 10,000 part technical limits)
 # Add exact CDN hostname ONLY if VdoCipher official exports redirect via a verified host:
 # VDOCIPHER_TRUSTED_DOWNLOAD_HOSTS=
 ```
-*Initial archive limit is capped at **2 GiB (`2147483648` bytes)** with **1 global worker concurrency slot**. Increase to 5 GiB / 10 GiB+ only after live production cloud workload observation.*
+*No arbitrary archive size limit (`2 GiB`, `10 GiB`, or `50 GiB`) is enforced; S3 multipart `partSize` scales dynamically (`16 MiB` baseline, scaling up cleanly to stay safely below AWS S3's 10,000-part ceiling while bounding in-flight upload buffers).*
 
 ---
 

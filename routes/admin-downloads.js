@@ -115,10 +115,7 @@ router.get('/', requireDownloadsFeatureEnabled, downloadReadLimiter, async (req,
       summary: data.summary,
       pagination: data.pagination,
       filters: data.filters,
-      limits: {
-        ...limits,
-        maxArchiveHuman: downloadHelper.formatBytesHuman(limits.maxArchiveBytes),
-      },
+      limits,
     });
   } catch (err) {
     return handleRouteError(req, res, err, 'Unable to load Download Center.');
