@@ -5,6 +5,7 @@ require('dotenv').config();
 const logger = require('../Helpers/logger');
 const db = require('../config/connection');
 const financeScheduler = require('../Helpers/finance-scheduler-helper');
+const downloadWorker = require('../Helpers/download-worker-helper');
 
 // Top-level rejection logging & fatal uncaughtException fail-fast shutdown
 process.on('unhandledRejection', (reason) => {
@@ -30,32 +31,46 @@ app.set('port', port);
 var server = http.createServer(app);
 
 let isShuttingDown = false;
-process.on('uncaughtException', (error) => {
-  logger.error('Uncaught Exception — shutting down:', error?.stack || error?.message || error);
+function shutdownGracefully(signal, exitCode = 0) {
   if (isShuttingDown) return;
   isShuttingDown = true;
+  logger.info(`Received ${signal} — initiating graceful shutdown...`);
 
   const forceExitTimer = setTimeout(() => {
-    process.exit(1);
+    process.exit(exitCode);
   }, 5000);
   forceExitTimer.unref();
 
-  const closeDatabaseAndExit = () => {
+  const closeResources = () => {
     financeScheduler.stopFinanceFeeScheduler();
     Promise.resolve()
+      .then(() => downloadWorker.stopDownloadWorkerLoop())
       .then(() => (typeof db.close === 'function' ? db.close() : undefined))
       .catch(() => { })
       .finally(() => {
         clearTimeout(forceExitTimer);
-        process.exit(1);
+        process.exit(exitCode);
       });
   };
 
   if (server && server.listening) {
-    server.close(closeDatabaseAndExit);
+    server.close(closeResources);
   } else {
-    closeDatabaseAndExit();
+    closeResources();
   }
+}
+
+process.on('SIGTERM', () => shutdownGracefully('SIGTERM', 0));
+process.on('SIGINT', () => shutdownGracefully('SIGINT', 0));
+process.on('message', (msg) => {
+  if (msg === 'shutdown') {
+    shutdownGracefully('PM2_SHUTDOWN', 0);
+  }
+});
+
+process.on('uncaughtException', (error) => {
+  logger.error('Uncaught Exception — shutting down:', error?.stack || error?.message || error);
+  shutdownGracefully('uncaughtException', 1);
 });
 
 /**
@@ -130,4 +145,6 @@ function onListening() {
   console.log("✅ Zeitnah running on " + bind);
   debug('Listening on ' + bind);
   financeScheduler.startFinanceFeeScheduler({ runOnStart: false });
+  downloadWorker.startDownloadWorkerLoop();
+  downloadWorker.runDownloadMaintenanceCycle().catch(() => {});
 }

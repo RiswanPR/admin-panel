@@ -1,0 +1,368 @@
+{{#if canAccessDownloads}}
+<!-- SUPER ADMIN DOWNLOAD CONFIGURATION MODAL -->
+<div class="modal fade" id="znDownloadConfigModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content" style="background:var(--card-solid, #091728);color:var(--text);border:1px solid var(--border);border-radius:18px;box-shadow:var(--shadow-lg);">
+      <div class="modal-header" style="border-bottom:1px solid var(--border);">
+        <h5 class="modal-title fw-bold">
+          <i class="fa-solid fa-cloud-arrow-down me-2" style="color:var(--brand-accent);"></i>
+          <span id="znDlModalTitle">Configure Download</span>
+        </h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" data-dismiss="modal" aria-label="Close" onclick="window.ZeitnahDownloads && window.ZeitnahDownloads.closeModal()"></button>
+      </div>
+      <div class="modal-body">
+        <div class="p-3 rounded mb-3" style="background:var(--surface-2);border:1px solid var(--border);">
+          <div class="small text-muted mb-1" id="znDlCourseLabel">Course: —</div>
+          <div class="fw-bold fs-6" id="znDlTargetLabel">—</div>
+        </div>
+
+        <div id="znDlLoading" class="text-center py-4">
+          <div class="spinner-border text-primary" role="status"></div>
+          <p class="small text-muted mt-2 mb-0">Checking eligible files and sizes...</p>
+        </div>
+
+        <div id="znDlError" class="alert alert-danger d-none mb-3"></div>
+
+        <div id="znDlContent" class="d-none">
+          <div class="row g-2 mb-3">
+            <div class="col-4">
+              <div class="p-2 rounded text-center" style="background:var(--chip-green-bg);color:var(--chip-green-text);">
+                <small class="d-block">Available Files</small>
+                <strong class="fs-5" id="znDlAvailableCount">0</strong>
+              </div>
+            </div>
+            <div class="col-4">
+              <div class="p-2 rounded text-center" style="background:var(--chip-yellow-bg);color:var(--chip-yellow-text);">
+                <small class="d-block">Unavailable</small>
+                <strong class="fs-5" id="znDlUnavailableCount">0</strong>
+              </div>
+            </div>
+            <div class="col-4">
+              <div class="p-2 rounded text-center" style="background:var(--chip-blue-bg);color:var(--chip-blue-text);">
+                <small class="d-block">Estimated Size</small>
+                <strong class="fs-5" id="znDlEstimatedSize">0 B</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="p-3 rounded mb-3" style="border:1px solid var(--border);background:var(--surface-2);">
+            <strong class="small d-block mb-2">Package Contents</strong>
+            <div class="form-check mb-2">
+              <input class="form-check-input zn-dl-opt" type="checkbox" id="znDlOptVideos" checked>
+              <label class="form-check-label" for="znDlOptVideos">Include Videos</label>
+            </div>
+            <div class="form-check mb-2">
+              <input class="form-check-input zn-dl-opt" type="checkbox" id="znDlOptExercises" checked>
+              <label class="form-check-label" for="znDlOptExercises">Include Exercise Resources (PDF, Excel, AutoCAD, ZIP)</label>
+            </div>
+            <div class="form-check mb-0">
+              <input class="form-check-input zn-dl-opt" type="checkbox" id="znDlOptThumbnails">
+              <label class="form-check-label" for="znDlOptThumbnails">Include Thumbnails &amp; Cover Images</label>
+            </div>
+          </div>
+
+          <div id="znDlPartialNotice" class="alert alert-warning d-none mb-3 small">
+            <strong>Partial Archive Notice:</strong> <span id="znDlPartialText"></span>
+          </div>
+
+          <div id="znDlDirectSection" class="d-none mb-3">
+            <strong class="small d-block mb-2">Direct Single-File Downloads</strong>
+            <div id="znDlDirectButtons" class="d-flex flex-wrap gap-2"></div>
+          </div>
+
+          <div id="znDlUnavailableListWrap" class="d-none mb-2">
+            <details>
+              <summary class="small fw-semibold text-muted" style="cursor:pointer;">Inspect unavailable item reasons</summary>
+              <ul id="znDlUnavailableList" class="small text-muted mt-2 mb-0 ps-3" style="max-height:140px;overflow:auto;"></ul>
+            </details>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer" style="border-top:1px solid var(--border);">
+        <a href="/admin/downloads" class="btn btn-outline-secondary btn-sm me-auto">
+          <i class="fa-solid fa-folder-arrow-down me-1"></i>Download Center
+        </a>
+        <button type="button" class="btn btn-outline-secondary btn-sm" onclick="window.ZeitnahDownloads.closeModal()">Cancel</button>
+        <button type="button" id="znDlPrepareBtn" class="btn btn-success btn-sm" disabled>
+          <i class="fa-solid fa-box-archive me-1"></i>Prepare Archive
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  if (window.ZeitnahDownloads) return;
+
+  var state = {
+    scope: 'chapter',
+    courseId: '',
+    chapterCode: '',
+    classId: '',
+    preflight: null,
+  };
+
+  function getEl(id) { return document.getElementById(id); }
+
+  function showModal() {
+    var modalEl = getEl('znDownloadConfigModal');
+    if (!modalEl) return;
+    if (modalEl.parentElement && modalEl.parentElement !== document.body) {
+      document.body.appendChild(modalEl);
+    }
+    if (window.bootstrap && window.bootstrap.Modal) {
+      window.bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    } else if (window.jQuery) {
+      window.jQuery(modalEl).modal('show');
+    }
+  }
+
+  function closeModal() {
+    var modalEl = getEl('znDownloadConfigModal');
+    if (!modalEl) return;
+    if (window.bootstrap && window.bootstrap.Modal) {
+      window.bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+    } else if (window.jQuery) {
+      window.jQuery(modalEl).modal('hide');
+    }
+  }
+
+  async function refreshPreflight() {
+    var loading = getEl('znDlLoading');
+    var errBox = getEl('znDlError');
+    var content = getEl('znDlContent');
+    var prepBtn = getEl('znDlPrepareBtn');
+    if (!loading || !content || !prepBtn) return;
+
+    loading.classList.remove('d-none');
+    content.classList.add('d-none');
+    errBox.classList.add('d-none');
+    prepBtn.disabled = true;
+
+    var params = new URLSearchParams({
+      scope: state.scope,
+      courseId: state.courseId,
+      chapterCode: state.chapterCode,
+      includeVideos: String(Boolean(getEl('znDlOptVideos')?.checked)),
+      includeExercises: String(Boolean(getEl('znDlOptExercises')?.checked)),
+      includeThumbnails: String(Boolean(getEl('znDlOptThumbnails')?.checked)),
+    });
+    if (state.scope === 'class' && state.classId) {
+      params.set('classId', state.classId);
+    }
+
+    try {
+      var res = await fetch('/admin/downloads/preflight?' + params.toString(), {
+        headers: { 'Accept': 'application/json' },
+      });
+      var data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Failed to inspect downloadable files.');
+      }
+
+      var pf = data.preflight;
+      state.preflight = pf;
+      getEl('znDlCourseLabel').textContent = 'Course: ' + (pf.course?.name || '—') + ' (' + (pf.course?.type || 'recording') + ')';
+      getEl('znDlTargetLabel').textContent = pf.scope === 'class'
+        ? ('Class: ' + (pf.targetClass?.title || '—'))
+        : ('Chapter: ' + (pf.chapter?.title || '—') + ' (' + (pf.summary?.totalClasses || 0) + ' classes)');
+
+      getEl('znDlAvailableCount').textContent = String(pf.summary?.availableFiles || 0);
+      getEl('znDlUnavailableCount').textContent = String(pf.summary?.unavailableFiles || 0);
+      getEl('znDlEstimatedSize').textContent = pf.summary?.estimatedHuman || '0 B';
+
+      var partialNotice = getEl('znDlPartialNotice');
+      var partialText = getEl('znDlPartialText');
+      if (pf.summary?.exceedsMaxSize) {
+        partialNotice.classList.remove('d-none');
+        partialText.textContent = 'Selected archive exceeds the maximum size limit. Uncheck videos or download classes individually.';
+      } else if ((pf.summary?.unavailableFiles || 0) > 0 && (pf.summary?.availableFiles || 0) > 0) {
+        partialNotice.classList.remove('d-none');
+        partialText.textContent = pf.summary.unavailableFiles + ' asset(s) (e.g., DRM-protected videos) cannot be exported and will be listed as UNAVAILABLE inside manifest.json.';
+      } else if ((pf.summary?.availableFiles || 0) === 0) {
+        partialNotice.classList.remove('d-none');
+        partialText.textContent = 'Zero downloadable files match your selection. Prepare Archive is disabled.';
+      } else {
+        partialNotice.classList.add('d-none');
+      }
+
+      // Direct single-file download shortcuts for Class scope
+      var directSec = getEl('znDlDirectSection');
+      var directBtns = getEl('znDlDirectButtons');
+      directBtns.replaceChildren();
+      if (pf.scope === 'class' && Array.isArray(pf.items) && pf.items[0]) {
+        var clsItem = pf.items[0];
+        var anyDirect = false;
+        if (clsItem.video && clsItem.video.eligible) {
+          anyDirect = true;
+          var vBtn = document.createElement('button');
+          vBtn.type = 'button';
+          vBtn.className = 'btn btn-primary btn-sm';
+          vBtn.textContent = 'Download Video (' + (clsItem.video.ext || '.mp4') + ')';
+          vBtn.addEventListener('click', function () {
+            triggerDirectAsset({ assetType: 'video' }, vBtn);
+          });
+          directBtns.appendChild(vBtn);
+        } else if (clsItem.video && !clsItem.video.eligible && getEl('znDlOptVideos')?.checked) {
+          anyDirect = true;
+          var lockSpan = document.createElement('span');
+          lockSpan.className = 'badge bg-secondary py-2 px-3';
+          lockSpan.textContent = 'Video Unavailable: ' + (clsItem.video.reason || 'DRM');
+          directBtns.appendChild(lockSpan);
+        }
+
+        if (Array.isArray(clsItem.exercises)) {
+          clsItem.exercises.forEach(function (ex) {
+            if (!ex.eligible) return;
+            anyDirect = true;
+            var eBtn = document.createElement('button');
+            eBtn.type = 'button';
+            eBtn.className = 'btn btn-outline-primary btn-sm';
+            eBtn.textContent = 'Exercise: ' + ex.title + ' (' + ex.ext + ')';
+            eBtn.addEventListener('click', function () {
+              triggerDirectAsset({ assetType: 'exercise', exerciseId: ex.exerciseId }, eBtn);
+            });
+            directBtns.appendChild(eBtn);
+          });
+        }
+        directSec.classList.toggle('d-none', !anyDirect);
+      } else {
+        directSec.classList.add('d-none');
+      }
+
+      // Unavailable list preview
+      var unWrap = getEl('znDlUnavailableListWrap');
+      var unList = getEl('znDlUnavailableList');
+      unList.replaceChildren();
+      if (Array.isArray(pf.unavailableItems) && pf.unavailableItems.length > 0) {
+        pf.unavailableItems.forEach(function (u) {
+          var li = document.createElement('li');
+          li.textContent = (u.classTitle || 'Item') + ' [' + u.assetType + ']: ' + u.reasonCode + ' — ' + (u.message || '');
+          unList.appendChild(li);
+        });
+        unWrap.classList.remove('d-none');
+      } else {
+        unWrap.classList.add('d-none');
+      }
+
+      prepBtn.disabled = !(pf.summary?.hasDownloadableAssets && !pf.summary?.exceedsMaxSize);
+      loading.classList.add('d-none');
+      content.classList.remove('d-none');
+    } catch (err) {
+      loading.classList.add('d-none');
+      errBox.textContent = err.message || 'Unable to check download eligibility.';
+      errBox.classList.remove('d-none');
+    }
+  }
+
+  async function triggerDirectAsset(opts, btnEl) {
+    if (!state.classId) return;
+    if (btnEl) btnEl.disabled = true;
+    try {
+      var res = await fetch('/admin/downloads/class/' + encodeURIComponent(state.classId) + '/asset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({
+          courseId: state.courseId,
+          chapterCode: state.chapterCode,
+          assetType: opts.assetType,
+          exerciseId: opts.exerciseId || null,
+        }),
+      });
+      var data = await res.json();
+      if (!res.ok || !data.success || !data.downloadUrl) {
+        throw new Error(data.message || 'Download link failed.');
+      }
+      var link = document.createElement('a');
+      link.href = data.downloadUrl;
+      link.rel = 'noreferrer noopener';
+      link.download = data.filename || '';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      if (window.Swal) Swal.fire('Download Error', err.message, 'error');
+      else alert(err.message);
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  async function queueArchiveJob() {
+    var prepBtn = getEl('znDlPrepareBtn');
+    if (prepBtn) prepBtn.disabled = true;
+    try {
+      var res = await fetch('/admin/downloads/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({
+          scope: state.scope,
+          courseId: state.courseId,
+          chapterCode: state.chapterCode,
+          classId: state.scope === 'class' ? state.classId : null,
+          includeVideos: Boolean(getEl('znDlOptVideos')?.checked),
+          includeExercises: Boolean(getEl('znDlOptExercises')?.checked),
+          includeThumbnails: Boolean(getEl('znDlOptThumbnails')?.checked),
+        }),
+      });
+      var data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Failed to queue download job.');
+      }
+      closeModal();
+      if (window.Swal) {
+        var r = await Swal.fire({
+          title: 'Archive Job Queued',
+          text: (data.job?.jobCode || 'Job') + ' is being prepared in the background.',
+          icon: 'success',
+          showCancelButton: true,
+          confirmButtonText: 'Open Download Center',
+          cancelButtonText: 'Stay Here',
+        });
+        if (r.isConfirmed) window.location.href = '/admin/downloads';
+      } else {
+        window.location.href = '/admin/downloads';
+      }
+    } catch (err) {
+      if (window.Swal) Swal.fire('Queue Failed', err.message, 'error');
+      else alert(err.message);
+      if (prepBtn) prepBtn.disabled = false;
+    }
+  }
+
+  function openModal(opts) {
+    state.scope = opts.scope === 'class' ? 'class' : 'chapter';
+    state.courseId = String(opts.courseId || '');
+    state.chapterCode = String(opts.chapterCode || '');
+    state.classId = String(opts.classId || '');
+
+    var titleEl = getEl('znDlModalTitle');
+    if (titleEl) {
+      titleEl.textContent = state.scope === 'class' ? 'Download Class Package' : 'Download Chapter Archive';
+    }
+    var optV = getEl('znDlOptVideos');
+    var optE = getEl('znDlOptExercises');
+    var optT = getEl('znDlOptThumbnails');
+    if (optV) optV.checked = opts.includeVideos !== false;
+    if (optE) optE.checked = opts.includeExercises !== false;
+    if (optT) optT.checked = Boolean(opts.includeThumbnails);
+
+    showModal();
+    refreshPreflight();
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    document.querySelectorAll('.zn-dl-opt').forEach(function (chk) {
+      chk.addEventListener('change', refreshPreflight);
+    });
+    var prepBtn = getEl('znDlPrepareBtn');
+    if (prepBtn) {
+      prepBtn.addEventListener('click', queueArchiveJob);
+    }
+  });
+
+  window.ZeitnahDownloads = { openModal: openModal, closeModal: closeModal, triggerDirectAsset: triggerDirectAsset };
+})();
+</script>
+{{/if}}

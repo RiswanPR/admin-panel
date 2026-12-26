@@ -241,6 +241,13 @@
             <span>Settings</span>
         </a>
         {{/if}}
+        {{#if canAccessDownloads}}
+        <a href="/admin/downloads" class="{{#ifEquals currentPage 'downloads'}}active{{/ifEquals}} superuser-nav-item">
+            <i class="fa-solid fa-cloud-arrow-down"></i>
+            <span>Download Center</span>
+            <span class="su-badge">SU</span>
+        </a>
+        {{/if}}
         <!-- Academy & LMS Modules -->
         <a href="/students" class="{{#ifEquals currentPage 'students'}}active{{/ifEquals}}">
             <i class="fa-solid fa-user-graduate"></i>
@@ -1275,3 +1282,7 @@
         setInterval(fetchNotifications, 30000);
     });
 </script>
+
+{{#if canAccessDownloads}}
+{{> admin/download-modal}}
+{{/if}}

@@ -181,6 +181,37 @@ router.get('/courses', verifyTeacherLogin, async (req, res) => {
   }
 });
 
+const stripPrivateMediaMetadataForTeacher = (courseOrChapterOrClass) => {
+  if (!courseOrChapterOrClass || typeof courseOrChapterOrClass !== 'object') return courseOrChapterOrClass;
+  const scrubClass = (cls) => {
+    if (!cls || typeof cls !== 'object') return;
+    delete cls.originalVideoUrl;
+    delete cls.archivedOriginalKey;
+    delete cls.originalFilename;
+    delete cls.videoSizeBytes;
+    delete cls.videoMimeType;
+    if (Array.isArray(cls.exercises)) {
+      cls.exercises.forEach((ex) => {
+        if (ex && typeof ex === 'object') {
+          delete ex.originalFilename;
+          delete ex.sizeBytes;
+          delete ex.mimeType;
+        }
+      });
+    }
+  };
+  if (Array.isArray(courseOrChapterOrClass.chapters)) {
+    courseOrChapterOrClass.chapters.forEach((ch) => {
+      if (ch && Array.isArray(ch.classes)) ch.classes.forEach(scrubClass);
+    });
+  } else if (Array.isArray(courseOrChapterOrClass.classes)) {
+    courseOrChapterOrClass.classes.forEach(scrubClass);
+  } else {
+    scrubClass(courseOrChapterOrClass);
+  }
+  return courseOrChapterOrClass;
+};
+
 // ═══════════════════════════════════════════════════
 // COURSE DETAIL / CHAPTERS
 // ═══════════════════════════════════════════════════
@@ -189,6 +220,7 @@ router.get('/courses/:id', verifyTeacherLogin, validateObjectIds(['id']), checkT
     const teacher = req.session.teacher;
     const course = await courseHelper.getCourseById(req.params.id);
     if (!course) return res.redirect('/teacher/courses');
+    stripPrivateMediaMetadataForTeacher(course);
 
     const chapters = (course.chapters || []).sort((a, b) => a.order - b.order);
 
@@ -226,6 +258,7 @@ router.get('/chapters/classes/:uniqueCode', verifyTeacherLogin, async (req, res)
     }
 
     const chapter = await classHelper.getChapterClasses(req.params.uniqueCode);
+    stripPrivateMediaMetadataForTeacher(chapter);
     const courseType = course?.type || 'recording';
 
     res.render('teacher/classes', {
@@ -266,6 +299,7 @@ router.get('/chapters/edit-class/:chapterCode/:classId', verifyTeacherLogin, asy
     if (!classData) {
       return res.redirect(`/teacher/chapters/classes/${chapterCode}`);
     }
+    stripPrivateMediaMetadataForTeacher(classData);
 
     const courseType = course?.type || 'recording';
 
@@ -770,6 +804,8 @@ router.get('/watch-class/:chapterCode/:classId', verifyTeacherLogin, validateObj
 
     await decorateCourse(course);
     await decorateClass(classData);
+    stripPrivateMediaMetadataForTeacher(course);
+    stripPrivateMediaMetadataForTeacher(classData);
 
     res.render('teacher/watch-class', {
       teacherPanel: true,
@@ -965,6 +1001,14 @@ router.post(
         return res.status(400).send('Unsupported exercise file type');
       }
 
+      const originalFilename = req.file.originalname
+        ? path.basename(String(req.file.originalname)).slice(0, 200)
+        : null;
+      const sizeBytes = Number.isFinite(Number(req.file.size)) && Number(req.file.size) > 0
+        ? Number(req.file.size)
+        : null;
+      const mimeType = String(req.file.mimetype || '').trim() || null;
+
       const destPath = `exercises/${Date.now()}-${Math.round(Math.random() * 1e9)}.${ext}`;
       const fileUrl = await uploadToS3(
         req.file.path || req.file.buffer,
@@ -977,7 +1021,10 @@ router.post(
           chapterId: req.body.chapterId,
           classId: req.body.classId,
           title: req.body.title,
-          type
+          type,
+          originalFilename,
+          sizeBytes,
+          mimeType,
         },
         fileUrl
       );
@@ -1059,13 +1106,20 @@ router.post(
       let filePayload = null;
       if (req.file) {
         const ext = path.extname(req.file.originalname).replace('.', '').toLowerCase();
+        const originalFilename = req.file.originalname
+          ? path.basename(String(req.file.originalname)).slice(0, 200)
+          : null;
+        const sizeBytes = Number.isFinite(Number(req.file.size)) && Number(req.file.size) > 0
+          ? Number(req.file.size)
+          : null;
+        const mimeType = String(req.file.mimetype || '').trim() || null;
         const destPath = `exercises/${Date.now()}-${Math.round(Math.random() * 1e9)}.${ext}`;
         const newUrl = await uploadToS3(
           req.file.path || req.file.buffer,
           destPath,
           req.file.mimetype
         );
-        filePayload = { newUrl, ext };
+        filePayload = { newUrl, ext, originalFilename, sizeBytes, mimeType };
       }
 
       const updated = await courseHelper.updateExercise(

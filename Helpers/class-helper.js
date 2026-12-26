@@ -39,21 +39,32 @@ module.exports = {
             }
 
             const thumbnail = data.thumbnailUrl;   // Firebase URL
-            const videoPath = files.video[0].path;
+            const videoFile = files.video[0];
+            const videoPath = videoFile.path;
             const courseType = data.courseType || 'recording';
+            const classObjectId = new ObjectId();
+            const originalFilename = videoFile.originalname
+                ? path.basename(String(videoFile.originalname)).slice(0, 200)
+                : null;
+            const videoSizeBytes = Number.isFinite(Number(videoFile.size)) && Number(videoFile.size) > 0
+                ? Number(videoFile.size)
+                : null;
+            const videoMimeType = String(videoFile.mimetype || '').trim() || null;
+            const ext = path.extname(videoFile.originalname || '') || '.mp4';
 
             let videoId = null;
             let videoUrl = null;
+            let originalVideoUrl = null;
+            let archivedOriginalKey = null;
             let videoSource = 'vdocipher';
 
             if (courseType === 'online') {
                 // ─── ONLINE COURSE → Upload to Amazon S3 ───
-
-                const ext = path.extname(files.video[0].originalname) || '.mp4';
                 const destPath = `classes/videos/${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
-                const mimeType = files.video[0].mimetype || 'video/mp4';
+                const mimeType = videoMimeType || 'video/mp4';
 
                 videoUrl = await uploadFileToS3(videoPath, destPath, mimeType);
+                originalVideoUrl = videoUrl;
                 videoSource = 's3';
 
             } else {
@@ -72,6 +83,16 @@ module.exports = {
 
                 videoId = uploadRes.videoId;
                 videoSource = 'vdocipher';
+
+                // Optional future private S3 archival of VdoCipher uploads (STRICTLY OFF by default)
+                if (String(process.env.ARCHIVE_VDOCIPHER_ORIGINALS_TO_S3 || '').toLowerCase() === 'true') {
+                    const vaultKey = `vault/originals/${String(targetCourse._id)}/${String(classObjectId)}${ext}`;
+                    archivedOriginalKey = await uploadFileToS3(
+                        videoPath,
+                        vaultKey,
+                        videoMimeType || 'video/mp4'
+                    );
+                }
             }
 
             // remove temp uploaded video
@@ -86,7 +107,7 @@ module.exports = {
             let durationSeconds = Number(data.duration) || 0;
 
             const newClass = {
-                _id: new ObjectId(),
+                _id: classObjectId,
                 title: data.title,
                 order: classesCount + 1,
                 duration: durationSeconds,
@@ -95,6 +116,11 @@ module.exports = {
                 videoId,               // VdoCipher ID (null for online)
                 videoUrl,              // S3 URL (null for recording)
                 videoSource,           // 'vdocipher' or 's3'
+                ...(originalVideoUrl ? { originalVideoUrl } : {}),
+                ...(archivedOriginalKey ? { archivedOriginalKey } : {}),
+                ...(originalFilename ? { originalFilename } : {}),
+                ...(videoSizeBytes ? { videoSizeBytes } : {}),
+                ...(videoMimeType ? { videoMimeType } : {}),
                 createdAt: new Date(),
                 exercises: []
             };
@@ -185,9 +211,8 @@ module.exports = {
 
             if (!classData) return false;
 
-            // delete video based on source
+            // delete video and any retained/archived original files based on source
             if (classData.videoSource === 's3' && classData.videoUrl) {
-                // ─── DELETE from S3 ───
                 try {
                     const storagePath = extractPathFromUrl(classData.videoUrl);
                     if (storagePath) await deleteFromS3(storagePath);
@@ -195,10 +220,27 @@ module.exports = {
                     console.warn('⚠️ Could not delete class video from S3:', e.message);
                 }
             } else if (classData.videoId) {
-                // ─── DELETE from VdoCipher ───
                 await vdocipherHelper.deleteVideo(
                     classData.videoId
                 );
+            }
+
+            if (classData.originalVideoUrl && classData.originalVideoUrl !== classData.videoUrl) {
+                try {
+                    const origPath = extractPathFromUrl(classData.originalVideoUrl);
+                    if (origPath) await deleteFromS3(origPath);
+                } catch (e) {
+                    console.warn('⚠️ Could not delete original class video from S3:', e.message);
+                }
+            }
+
+            if (classData.archivedOriginalKey) {
+                try {
+                    const vaultPath = extractPathFromUrl(classData.archivedOriginalKey);
+                    if (vaultPath) await deleteFromS3(vaultPath);
+                } catch (e) {
+                    console.warn('⚠️ Could not delete archived original video from S3:', e.message);
+                }
             }
 
             // delete thumbnail from Firebase
@@ -388,31 +430,82 @@ module.exports = {
             if (classIdx === -1) throw new Error('Class not found');
 
             const existingClass = chapter.classes[classIdx];
-            const courseType = data.courseType || 'recording';
+            const courseType = data.courseType || course.type || 'recording';
 
             let newThumbnail = data.thumbnailUrl || existingClass.thumbnail;
             
             // Video update logic if provided
             if (files?.video?.[0]) {
-                const videoPath = files.video[0].path;
-                
+                const videoFile = files.video[0];
+                const videoPath = videoFile.path;
+                const previousVideoUrl = existingClass.videoUrl;
+                const previousOriginalVideoUrl = existingClass.originalVideoUrl;
+                const previousArchivedOriginalKey = existingClass.archivedOriginalKey;
+                const previousVideoId = existingClass.videoId;
+                const previousVideoSource = existingClass.videoSource;
+
+                const originalFilename = videoFile.originalname
+                    ? path.basename(String(videoFile.originalname)).slice(0, 200)
+                    : null;
+                const videoSizeBytes = Number.isFinite(Number(videoFile.size)) && Number(videoFile.size) > 0
+                    ? Number(videoFile.size)
+                    : null;
+                const videoMimeType = String(videoFile.mimetype || '').trim() || null;
+                const videoExt = path.extname(videoFile.originalname || '') || '.mp4';
+
                 if (courseType === 'online') {
                     // Upload to S3
-                    const videoExt = path.extname(files.video[0].originalname) || '.mp4';
                     const videoDest = `class-videos/${new ObjectId().toString()}${videoExt}`;
-                    const uploadedKey = await uploadFileToS3(videoPath, videoDest, files.video[0].mimetype);
+                    const uploadedKey = await uploadFileToS3(videoPath, videoDest, videoMimeType || videoFile.mimetype);
                     existingClass.videoUrl = uploadedKey;
+                    existingClass.originalVideoUrl = uploadedKey;
+                    existingClass.archivedOriginalKey = null;
                     existingClass.videoId = null;
                     existingClass.videoSource = 's3';
                 } else {
                     // Upload to Vdocipher
                     const vdoResponse = await vdocipherHelper.uploadVideo(videoPath, data.title);
+                    if (!vdoResponse || !vdoResponse.success || !vdoResponse.videoId) {
+                        throw new Error(vdoResponse?.error || 'VdoCipher upload failed');
+                    }
                     existingClass.videoId = vdoResponse.videoId;
                     existingClass.videoUrl = null;
+                    existingClass.originalVideoUrl = null;
                     existingClass.videoSource = 'vdocipher';
+
+                    if (String(process.env.ARCHIVE_VDOCIPHER_ORIGINALS_TO_S3 || '').toLowerCase() === 'true') {
+                        const vaultKey = `vault/originals/${String(course._id)}/${String(existingClass._id)}${videoExt}`;
+                        existingClass.archivedOriginalKey = await uploadFileToS3(
+                            videoPath,
+                            vaultKey,
+                            videoMimeType || 'video/mp4'
+                        );
+                    } else {
+                        existingClass.archivedOriginalKey = null;
+                    }
                 }
-                
+
+                if (originalFilename) existingClass.originalFilename = originalFilename;
+                if (videoSizeBytes) existingClass.videoSizeBytes = videoSizeBytes;
+                if (videoMimeType) existingClass.videoMimeType = videoMimeType;
+
                 if (fs.existsSync(videoPath)) fs.unlinkSync(videoPath);
+
+                // Clean up replaced previous media references to avoid orphaned S3/VdoCipher assets
+                if (previousVideoSource === 's3' && previousVideoUrl && previousVideoUrl !== existingClass.videoUrl) {
+                    const prevKey = extractPathFromUrl(previousVideoUrl);
+                    if (prevKey) await deleteFromS3(prevKey).catch(() => {});
+                } else if (previousVideoId && previousVideoId !== existingClass.videoId) {
+                    await vdocipherHelper.deleteVideo(previousVideoId).catch(() => {});
+                }
+                if (previousOriginalVideoUrl && previousOriginalVideoUrl !== previousVideoUrl && previousOriginalVideoUrl !== existingClass.originalVideoUrl) {
+                    const prevOrigKey = extractPathFromUrl(previousOriginalVideoUrl);
+                    if (prevOrigKey) await deleteFromS3(prevOrigKey).catch(() => {});
+                }
+                if (previousArchivedOriginalKey && previousArchivedOriginalKey !== existingClass.archivedOriginalKey) {
+                    const prevVaultKey = extractPathFromUrl(previousArchivedOriginalKey);
+                    if (prevVaultKey) await deleteFromS3(prevVaultKey).catch(() => {});
+                }
             }
             
             existingClass.title = data.title;

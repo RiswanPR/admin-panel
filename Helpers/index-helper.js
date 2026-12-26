@@ -128,6 +128,23 @@ const ensureIndexes = async (db) => {
       { departmentId: 1, normalizedTitle: 1 },
       { unique: true, partialFilterExpression: { status: 'pending' } },
     ],
+    // Super Admin Download System Indexes (Phase 2)
+    [collection.DOWNLOAD_JOBS_COLLECTION, { status: 1, createdAt: 1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { 'requestedBy.adminId': 1, createdAt: -1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { courseId: 1, chapterCode: 1, createdAt: -1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { status: 1, expiresAt: 1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { status: 1, 'worker.leaseExpiresAt': 1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { jobCode: 1 }, { unique: true }],
+    [
+      collection.DOWNLOAD_JOBS_COLLECTION,
+      { requestFingerprint: 1 },
+      {
+        unique: true,
+        partialFilterExpression: { status: { $in: ['QUEUED', 'PROCESSING'] } },
+      },
+    ],
+    [collection.AUDIT_LOG_COLLECTION, { action: 1, createdAt: -1 }],
+    [collection.AUDIT_LOG_COLLECTION, { entityType: 1, entityId: 1, createdAt: -1 }],
   ];
 
   await Promise.allSettled(
@@ -150,6 +167,23 @@ const ensureCatalogueIndexes = async (db) => {
       { departmentId: 1, normalizedTitle: 1 },
       { unique: true, partialFilterExpression: { status: 'pending' } },
     ],
+    // Super Admin Download System Indexes (Phase 2)
+    [collection.DOWNLOAD_JOBS_COLLECTION, { status: 1, createdAt: 1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { 'requestedBy.adminId': 1, createdAt: -1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { courseId: 1, chapterCode: 1, createdAt: -1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { status: 1, expiresAt: 1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { status: 1, 'worker.leaseExpiresAt': 1 }],
+    [collection.DOWNLOAD_JOBS_COLLECTION, { jobCode: 1 }, { unique: true }],
+    [
+      collection.DOWNLOAD_JOBS_COLLECTION,
+      { requestFingerprint: 1 },
+      {
+        unique: true,
+        partialFilterExpression: { status: { $in: ['QUEUED', 'PROCESSING'] } },
+      },
+    ],
+    [collection.AUDIT_LOG_COLLECTION, { action: 1, createdAt: -1 }],
+    [collection.AUDIT_LOG_COLLECTION, { entityType: 1, entityId: 1, createdAt: -1 }],
   ];
   return Promise.allSettled(
     catalogueIndexDefs.map(([col, keys, opts]) => createIndexIfPossible(db, col, keys, opts))

@@ -188,6 +188,12 @@
                                     Delete
                                 </button>
                             </div>
+                            {{#if ../canAccessDownloads}}
+                            <button type="button" class="btn btn-outline-success btn-sm w-100 mt-2"
+                                onclick="window.ZeitnahDownloads && window.ZeitnahDownloads.openModal({ scope: 'class', courseId: '{{this.courseId}}', chapterCode: '{{this.chapterCode}}', classId: '{{this._id}}' })">
+                                <i class="fa-solid fa-cloud-arrow-down me-1"></i>Download Class
+                            </button>
+                            {{/if}}
                         </div>
                     </div>
 
@@ -251,6 +257,12 @@
                                 <button class="btn btn-outline-danger btn-sm" onclick="deleteClass('{{this.chapterCode}}','{{this._id}}')">
                                     <i class="fa-solid fa-trash"></i>
                                 </button>
+                                {{#if ../canAccessDownloads}}
+                                <button type="button" class="btn btn-outline-success btn-sm" title="Download Class"
+                                    onclick="window.ZeitnahDownloads && window.ZeitnahDownloads.openModal({ scope: 'class', courseId: '{{this.courseId}}', chapterCode: '{{this.chapterCode}}', classId: '{{this._id}}' })">
+                                    <i class="fa-solid fa-cloud-arrow-down"></i>
+                                </button>
+                                {{/if}}
                             </div>
                         </td>
                     </tr>

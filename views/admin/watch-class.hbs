@@ -154,6 +154,12 @@
                     <a href="/chapters" class="btn btn-outline-secondary btn-sm">
                         <i class="fa-solid fa-book me-2"></i>All Chapters
                     </a>
+                    {{#if canAccessDownloads}}
+                    <button type="button" class="btn btn-success btn-sm"
+                        onclick="window.ZeitnahDownloads && window.ZeitnahDownloads.openModal({ scope: 'class', courseId: '{{course._id}}', chapterCode: '{{chapterCode}}', classId: '{{classData._id}}' })">
+                        <i class="fa-solid fa-cloud-arrow-down me-2"></i>Download Class Assets
+                    </button>
+                    {{/if}}
                 </div>
             </div>
         </div>

@@ -55,5 +55,8 @@ module.exports = {
     // Professional Identity Catalogue Collections (Phase 1)
     CATALOGUE_DEPARTMENTS_COLLECTION: 'catalogue_departments',
     CATALOGUE_TITLES_COLLECTION: 'catalogue_titles',
-    CATALOGUE_TITLE_REQUESTS_COLLECTION: 'catalogue_title_requests'
+    CATALOGUE_TITLE_REQUESTS_COLLECTION: 'catalogue_title_requests',
+    // Super Admin Download System Collections (Phase 2)
+    DOWNLOAD_JOBS_COLLECTION: 'download_jobs',
+    DOWNLOAD_CONTROL_COLLECTION: 'download_control'
 };

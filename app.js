@@ -24,6 +24,7 @@ const financeRouter = require('./routes/finance');
 var adminGovernanceRouter = require('./routes/admin-governance');
 var adminCommunityRouter = require('./routes/admin-community');
 var adminCatalogueRouter = require('./routes/admin-catalogue');
+const adminDownloadsRouter = require('./routes/admin-downloads');
 var db = require('./config/connection');
 const errorHelper = require('./Helpers/error-helper');
 const { ensureCsrfToken, verifyCsrf } = require('./middleware/csrf');
@@ -636,6 +637,7 @@ app.use((req, res, next) => {
 app.use('/admin', revalidateAdminSessionIfPresent);
 app.use('/admin/community', adminCommunityRouter);
 app.use('/admin/catalogue', adminCatalogueRouter);
+app.use('/admin/downloads', injectAdminLocals({ setAdminsFlag: true }), adminDownloadsRouter);
 app.use('/admin', adminGovernanceRouter);
 app.use((req, res, next) => (req.path.startsWith('/teacher') || req.path.startsWith('/finance') ? next() : injectAdminLocals()(req, res, next)));
 // Mount prefixed portals before root '/' admin routers so wildcard params like /:id/students cannot shadow /finance/* or /teacher/*

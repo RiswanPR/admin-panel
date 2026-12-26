@@ -54,6 +54,28 @@ const deleteChapterFiles = async (chapter) => {
                 }
             }
 
+            if (classData.originalVideoUrl && classData.originalVideoUrl !== classData.videoUrl) {
+                try {
+                    const origPath = extractPathFromUrl(classData.originalVideoUrl);
+                    if (origPath) {
+                        await deleteFromS3(origPath);
+                    }
+                } catch (e) {
+                    console.warn('⚠️ Could not delete original class video from S3:', e.message);
+                }
+            }
+
+            if (classData.archivedOriginalKey) {
+                try {
+                    const vaultPath = extractPathFromUrl(classData.archivedOriginalKey);
+                    if (vaultPath) {
+                        await deleteFromS3(vaultPath);
+                    }
+                } catch (e) {
+                    console.warn('⚠️ Could not delete archived original video from S3:', e.message);
+                }
+            }
+
             // thumbnail
             if (classData.thumbnail) {
                 try {
@@ -779,8 +801,13 @@ module.exports = {
                                                                         const exerciseObj = {
                                                                             _id: new ObjectId(),
                                                                             title: String(data.title).trim(),
-                                                                            file: fileUrl,   // Firebase URL
-                                                                            type: data.type
+                                                                            file: fileUrl,   // S3 object key
+                                                                            type: data.type,
+                                                                            ...(data.originalFilename ? { originalFilename: String(data.originalFilename).slice(0, 200) } : {}),
+                                                                            ...(Number.isFinite(Number(data.sizeBytes)) && Number(data.sizeBytes) > 0
+                                                                                ? { sizeBytes: Number(data.sizeBytes) }
+                                                                                : {}),
+                                                                            ...(data.mimeType ? { mimeType: String(data.mimeType).trim() } : {})
                                                                         };
 
                                                                         const result = await db.get()
@@ -1062,12 +1089,16 @@ module.exports = {
                                                                                 if (!exercise) return false;
 
                                                                                 let newFileName =
-                                                                                    exercise.file;   // existing Firebase URL
+                                                                                    exercise.file;   // existing S3 key
 
                                                                                 let newType =
                                                                                     exercise.type;
 
-                                                                                // new file uploaded: file = { newUrl, ext } passed from route
+                                                                                let newOriginalFilename = exercise.originalFilename || null;
+                                                                                let newSizeBytes = exercise.sizeBytes || null;
+                                                                                let newMimeType = exercise.mimeType || null;
+
+                                                                                // new file uploaded: file = { newUrl, ext, originalFilename, sizeBytes, mimeType } passed from route
                                                                                 if (file) {
                                                                                     const ext = file.ext;
 
@@ -1076,7 +1107,7 @@ module.exports = {
                                                                                     else if (ext === 'dwg') newType = 'autocad';
                                                                                     else if (ext === 'zip') newType = 'zip';
 
-                                                                                    // Delete old exercise file from Firebase
+                                                                                    // Delete old exercise file from S3
                                                                                     try {
                                                                                         const oldStoragePath = extractPathFromUrl(exercise.file);
                                                                                         if (oldStoragePath) await deleteFromS3(oldStoragePath);
@@ -1084,7 +1115,32 @@ module.exports = {
                                                                                         console.warn('⚠️ Could not delete old exercise from Firebase:', e.message);
                                                                                     }
 
-                                                                                    newFileName = file.newUrl;  // new Firebase URL
+                                                                                    newFileName = file.newUrl;  // new S3 key
+                                                                                    newOriginalFilename = file.originalFilename || null;
+                                                                                    newSizeBytes = Number.isFinite(Number(file.sizeBytes)) && Number(file.sizeBytes) > 0
+                                                                                        ? Number(file.sizeBytes)
+                                                                                        : null;
+                                                                                    newMimeType = file.mimeType || null;
+                                                                                }
+
+                                                                                const setFields = {
+                                                                                    "chapters.$[chapter].classes.$[class].exercises.$[exercise].title":
+                                                                                        data.title,
+
+                                                                                    "chapters.$[chapter].classes.$[class].exercises.$[exercise].file":
+                                                                                        newFileName,
+
+                                                                                    "chapters.$[chapter].classes.$[class].exercises.$[exercise].type":
+                                                                                        newType
+                                                                                };
+                                                                                if (newOriginalFilename) {
+                                                                                    setFields["chapters.$[chapter].classes.$[class].exercises.$[exercise].originalFilename"] = newOriginalFilename;
+                                                                                }
+                                                                                if (newSizeBytes) {
+                                                                                    setFields["chapters.$[chapter].classes.$[class].exercises.$[exercise].sizeBytes"] = newSizeBytes;
+                                                                                }
+                                                                                if (newMimeType) {
+                                                                                    setFields["chapters.$[chapter].classes.$[class].exercises.$[exercise].mimeType"] = newMimeType;
                                                                                 }
 
                                                                                 const result = await db.get()
@@ -1095,16 +1151,7 @@ module.exports = {
                                                                                             "chapters.classes._id": new ObjectId(data.classId)
                                                                                         },
                                                                                         {
-                                                                                            $set: {
-                                                                                                "chapters.$[chapter].classes.$[class].exercises.$[exercise].title":
-                                                                                                    data.title,
-
-                                                                                                "chapters.$[chapter].classes.$[class].exercises.$[exercise].file":
-                                                                                                    newFileName,
-
-                                                                                                "chapters.$[chapter].classes.$[class].exercises.$[exercise].type":
-                                                                                                    newType
-                                                                                            }
+                                                                                            $set: setFields
                                                                                         },
                                                                                         {
                                                                                             arrayFilters: [

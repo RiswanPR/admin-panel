@@ -17,6 +17,9 @@ const injectAdminLocals = ({ setAdminsFlag = false } = {}) => {
     res.locals.viewMode = req.query?.view === 'table' ? 'table' : 'card';
     res.locals.sessionAdmin = admin;
     res.locals.isSuperuser = Boolean(admin && admin.role === 'superuser');
+    res.locals.enableSuperadminDownloads =
+      String(process.env.ENABLE_SUPERADMIN_DOWNLOADS || 'false').trim().toLowerCase() === 'true';
+    res.locals.canAccessDownloads = Boolean(res.locals.isSuperuser && res.locals.enableSuperadminDownloads);
     res.locals.adminCapabilities = permissionsHelper.getAdminCapabilities(admin);
 
     res.locals.canManageNetwork = permissionsHelper.hasCapability(admin, 'manage_network');

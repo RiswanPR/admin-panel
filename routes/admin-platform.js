@@ -199,16 +199,27 @@ router.get('/full-backup', verifyLogin, verifySuperuser, async (req, res) => {
 router.get('/course/:id/backup', verifyLogin, verifySuperuser, validateObjectIds(['id']), async (req, res) => {
   try {
     const { downloadCourseBackup } = require('../Helpers/backup-helper');
-    await downloadCourseBackup(req.params.id, res);
+    const summary = await downloadCourseBackup(req.params.id, res);
 
     logAudit(req, {
-      action: 'backup.course.download',
+      action: summary?.aborted ? 'backup.course.aborted' : 'backup.course.download',
       entityType: 'course',
       entityId: req.params.id,
-      message: `Course backup downloaded (ZIP)`
+      status: summary?.aborted ? 'failed' : 'success',
+      message: summary?.aborted
+        ? 'Course backup aborted due to client disconnect'
+        : 'Course backup downloaded (ZIP)',
+      metadata: summary || {},
     });
   } catch (err) {
     logger.info('Course Backup Error:', err.message);
+    logAudit(req, {
+      action: 'backup.course.failed',
+      entityType: 'course',
+      entityId: req.params.id,
+      status: 'failed',
+      message: `Course backup failed: ${err.message || 'Unknown error'}`,
+    });
     if (!res.headersSent) {
       res.status(500).json({ success: false, error: err.message || 'Backup failed' });
     }

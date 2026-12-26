@@ -14,6 +14,8 @@ const logger = require('../Helpers/logger');
 const courseHelpers = require('../Helpers/course-helper');
 const financeLedgerHelper = require('../Helpers/finance-ledger-helper');
 const classHelper = require('../Helpers/class-helper');
+const teacherHelpers = require('../Helpers/teacher-helper');
+const permissionsHelper = require('../Helpers/permissions-helper');
 const mediaHelper = require('../Helpers/media-helper');
 const { decorateClass, decorateCourse } = require('../Helpers/image-url-helper');
 const { requireCapability } = require('../Helpers/permissions-helper');
@@ -317,7 +319,9 @@ router.get(
         {
           admins: true,
           chapter,
-          courseType
+          courseType,
+          courseId: course?._id ? String(course._id) : '',
+          courseName: course?.name || ''
         }
       );
 
@@ -609,11 +613,39 @@ router.get(
   verifyAdminOrTeacherLogin,
   async (req, res) => {
     try {
+      const videoId = String(req.params.videoId || '').trim();
+      if (!videoId || !/^[a-zA-Z0-9_-]{3,128}$/.test(videoId)) {
+        return res.status(400).json({ error: 'Invalid video identifier' });
+      }
 
-      const videoId = req.params.videoId;
+      const course = await db.get()
+        .collection(collection.COURSE_COLLECTION)
+        .findOne(
+          { 'chapters.classes.videoId': videoId },
+          { projection: { _id: 1 } }
+        );
+
+      if (!course) {
+        return res.status(404).json({ error: 'Class video not found' });
+      }
+
+      if (req.session?.adminloggedIn) {
+        const admin = res.locals?.sessionAdmin || req.session.admin;
+        const canPreview = admin?.role === 'superuser' || permissionsHelper.hasCapability(admin, 'manage_classes');
+        if (!canPreview) {
+          return res.status(403).json({ error: 'Permission denied' });
+        }
+      } else if (req.session?.teacherloggedIn && req.session?.teacher?._id) {
+        const ownsCourse = await teacherHelpers.teacherOwnsCourse(req.session.teacher._id, course._id);
+        if (!ownsCourse) {
+          return res.status(403).json({ error: 'Access Denied — Course not assigned to you' });
+        }
+      } else {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
 
       const response = await axios.post(
-        `https://dev.vdocipher.com/api/videos/${videoId}/otp`,
+        `https://dev.vdocipher.com/api/videos/${encodeURIComponent(videoId)}/otp`,
         {
           ttl: 300
         },
@@ -871,7 +903,16 @@ router.post(
         return res.status(400).send('Unsupported exercise file type');
       }
 
-      // Upload exercise file to Firebase
+      // Capture metadata before uploadToS3 unlinks local disk scratch path
+      const originalFilename = req.file.originalname
+        ? path.basename(String(req.file.originalname)).slice(0, 200)
+        : null;
+      const sizeBytes = Number.isFinite(Number(req.file.size)) && Number(req.file.size) > 0
+        ? Number(req.file.size)
+        : null;
+      const mimeType = String(req.file.mimetype || '').trim() || null;
+
+      // Upload exercise file to S3
       const destPath = `exercises/${Date.now()}-${Math.round(Math.random() * 1e9)}.${ext}`;
       const fileUrl = await uploadToS3(
         req.file.path || req.file.buffer,
@@ -884,7 +925,10 @@ router.post(
           chapterId: req.body.chapterId,
           classId: req.body.classId,
           title: req.body.title,
-          type
+          type,
+          originalFilename,
+          sizeBytes,
+          mimeType,
         },
         fileUrl
       );
@@ -1042,13 +1086,20 @@ router.post(
       let filePayload = null;
       if (req.file) {
         const ext = path.extname(req.file.originalname).replace('.', '').toLowerCase();
+        const originalFilename = req.file.originalname
+          ? path.basename(String(req.file.originalname)).slice(0, 200)
+          : null;
+        const sizeBytes = Number.isFinite(Number(req.file.size)) && Number(req.file.size) > 0
+          ? Number(req.file.size)
+          : null;
+        const mimeType = String(req.file.mimetype || '').trim() || null;
         const destPath = `exercises/${Date.now()}-${Math.round(Math.random() * 1e9)}.${ext}`;
         const newUrl = await uploadToS3(
           req.file.path || req.file.buffer,
           destPath,
           req.file.mimetype
         );
-        filePayload = { newUrl, ext };
+        filePayload = { newUrl, ext, originalFilename, sizeBytes, mimeType };
       }
 
       const updated = await courseHelpers.updateExercise(

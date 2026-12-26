@@ -9,9 +9,16 @@
  *   → deletes a file from S3 (silently ignores "not found")
  */
 
-const { S3Client, DeleteObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+const {
+  S3Client,
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectVersionsCommand,
+} = require('@aws-sdk/client-s3');
 const { Upload } = require('@aws-sdk/lib-storage');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const { PassThrough } = require('stream');
 const fs = require('fs');
 const logger = require('../Helpers/logger');
 
@@ -243,10 +250,244 @@ const getS3ObjectStream = async (key) => {
     return {
       stream: response.Body,
       contentType: response.ContentType || 'application/octet-stream',
+      contentLength: Number.isFinite(Number(response.ContentLength)) ? Number(response.ContentLength) : null,
+      etag: response.ETag || null,
     };
   } catch (err) {
     console.warn('S3 stream warning:', err.message);
     return null;
+  }
+};
+
+/**
+ * Retrieve S3 object metadata via HeadObject without downloading content.
+ * Returns { exists, key, sizeBytes, contentType, etag, lastModified } or
+ * { exists: false, reason, error } when missing or unreachable.
+ */
+const headS3Object = async (keyOrUrl) => {
+  const objectKey = extractPathFromUrl(keyOrUrl);
+  if (!objectKey || !bucketName) {
+    return { exists: false, key: null, reason: 'INVALID_STORAGE_REFERENCE' };
+  }
+
+  try {
+    const response = await s3Client.send(
+      new HeadObjectCommand({
+        Bucket: bucketName,
+        Key: objectKey,
+      })
+    );
+    return {
+      exists: true,
+      key: objectKey,
+      sizeBytes: Number.isFinite(Number(response.ContentLength)) ? Number(response.ContentLength) : null,
+      contentType: response.ContentType || 'application/octet-stream',
+      etag: response.ETag || null,
+      lastModified: response.LastModified || null,
+    };
+  } catch (err) {
+    const statusCode = err?.$metadata?.httpStatusCode;
+    const errName = String(err?.name || err?.Code || '');
+    if (statusCode === 404 || errName === 'NotFound' || errName === 'NoSuchKey') {
+      return { exists: false, key: objectKey, reason: 'S3_OBJECT_MISSING' };
+    }
+    return {
+      exists: false,
+      key: objectKey,
+      reason: 'PROVIDER_TEMPORARILY_UNAVAILABLE',
+      error: err.message,
+    };
+  }
+};
+
+const encodeRFC5987ValueChars = (str) =>
+  encodeURIComponent(String(str || 'download'))
+    .replace(/['()*!]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
+const sanitizeContentDispositionFilename = (filename) => {
+  const raw = String(filename || 'download').replace(/[\r\n\0"/\\]/g, '_').trim() || 'download';
+  const asciiFallback = raw
+    .replace(/[^\x20-\x7E]/g, '_')
+    .replace(/[;]/g, '_')
+    .slice(0, 180)
+    .trim() || 'download';
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeRFC5987ValueChars(raw.slice(0, 180))}`;
+};
+
+/**
+ * Generate a short-lived pre-signed S3 download URL enforcing attachment headers.
+ * Fails closed (throws) when storage key is invalid, bucket is unconfigured, or signing fails.
+ */
+const getSignedS3DownloadUrl = async (
+  keyOrUrl,
+  { filename = 'download', contentType = 'application/octet-stream', expiresIn } = {}
+) => {
+  if (!bucketName) {
+    throw new Error('AWS_S3_BUCKET_NAME is not configured.');
+  }
+  const objectKey = extractPathFromUrl(keyOrUrl);
+  if (!objectKey) {
+    throw new Error('Invalid or untrusted S3 object reference.');
+  }
+
+  const configuredTtl = Number(process.env.DOWNLOAD_SIGNED_URL_TTL_SECONDS || 120);
+  const ttl = Math.max(30, Math.min(900, Number(expiresIn) || configuredTtl || 120));
+
+  const command = new GetObjectCommand({
+    Bucket: bucketName,
+    Key: objectKey,
+    ResponseContentDisposition: sanitizeContentDispositionFilename(filename),
+    ...(contentType ? { ResponseContentType: String(contentType) } : {}),
+  });
+
+  const url = await getSignedUrl(s3Client, command, { expiresIn: ttl });
+  if (!url) {
+    throw new Error('Failed to generate signed download URL.');
+  }
+  return { url, expiresIn: ttl, key: objectKey };
+};
+
+/**
+ * Create a bounded multipart upload stream backed by PassThrough -> S3 Upload.
+ * Never buffers complete archives in memory or local disk.
+ */
+const createS3MultipartUploadStream = (
+  destKey,
+  contentType = 'application/zip',
+  { partSize = 16 * 1024 * 1024, queueSize = 2, highWaterMark = 256 * 1024 } = {}
+) => {
+  if (!bucketName) {
+    throw new Error('AWS_S3_BUCKET_NAME is not configured.');
+  }
+  const key = normalizeKey(destKey);
+  if (!key || key.includes('..')) {
+    throw new Error('Invalid destination S3 archive key.');
+  }
+
+  const passThrough = new PassThrough({ highWaterMark });
+  const upload = new Upload({
+    client: s3Client,
+    params: {
+      Bucket: bucketName,
+      Key: key,
+      Body: passThrough,
+      ContentType: contentType || 'application/zip',
+      CacheControl: 'private, no-store, max-age=0',
+    },
+    partSize,
+    queueSize,
+    leavePartsOnError: false,
+  });
+
+  const donePromise = upload.done().then((result) => ({
+    key,
+    bucket: bucketName,
+    etag: result?.ETag || null,
+    versionId: result?.VersionId || null,
+  }));
+
+  const abort = async () => {
+    try {
+      if (typeof upload.abort === 'function') {
+        await upload.abort();
+      }
+    } catch (abortErr) {
+      logger.warn(`S3 multipart abort warning for "${key}": ${abortErr.message}`);
+    } finally {
+      passThrough.destroy();
+    }
+  };
+
+  return { passThrough, donePromise, abort, key, bucket: bucketName };
+};
+
+/**
+ * Delete a temporary S3 archive object (plus versionId and noncurrent versions/delete markers when enabled).
+ * Returns { deleted, reason } and does NOT claim success on transient S3 failures.
+ */
+const TEMP_ARCHIVE_PREFIX = 'downloads/temp-archives/';
+
+const deleteTemporaryArchive = async (keyOrUrl, { versionId = null, deleteAllVersions = true, clientOverride = null } = {}) => {
+  const objectKey = extractPathFromUrl(keyOrUrl);
+  if (!objectKey) {
+    return { deleted: false, reason: 'INVALID_STORAGE_REFERENCE' };
+  }
+  // Defense-in-depth invariant: archive cleanup MUST NEVER delete source videos, exercises, or non-temp keys
+  if (!objectKey.startsWith(TEMP_ARCHIVE_PREFIX) || objectKey.includes('..')) {
+    return { deleted: false, key: objectKey, reason: 'REFUSED_NON_TEMP_ARCHIVE_KEY' };
+  }
+  if (!bucketName) {
+    return { deleted: false, reason: 'BUCKET_NOT_CONFIGURED' };
+  }
+
+  const activeClient = clientOverride || s3Client;
+  let deletedVersions = 0;
+
+  try {
+    await activeClient.send(
+      new DeleteObjectCommand({
+        Bucket: bucketName,
+        Key: objectKey,
+        ...(versionId ? { VersionId: versionId } : {}),
+      })
+    );
+    deletedVersions += 1;
+
+    if (deleteAllVersions) {
+      try {
+        let keyMarker;
+        let versionIdMarker;
+        let pages = 0;
+        const maxPages = 50;
+
+        do {
+          const listed = await activeClient.send(
+            new ListObjectVersionsCommand({
+              Bucket: bucketName,
+              Prefix: objectKey,
+              MaxKeys: 1000,
+              ...(keyMarker ? { KeyMarker: keyMarker } : {}),
+              ...(versionIdMarker ? { VersionIdMarker: versionIdMarker } : {}),
+            })
+          );
+
+          const matching = [
+            ...(Array.isArray(listed?.Versions) ? listed.Versions : []),
+            ...(Array.isArray(listed?.DeleteMarkers) ? listed.DeleteMarkers : []),
+          ].filter((item) => item && item.Key === objectKey && item.VersionId && item.VersionId !== versionId);
+
+          for (const item of matching) {
+            await activeClient.send(
+              new DeleteObjectCommand({
+                Bucket: bucketName,
+                Key: objectKey,
+                VersionId: item.VersionId,
+              })
+            );
+            deletedVersions += 1;
+          }
+
+          keyMarker = listed?.IsTruncated ? listed.NextKeyMarker : undefined;
+          versionIdMarker = listed?.IsTruncated ? listed.NextVersionIdMarker : undefined;
+          pages += 1;
+        } while (keyMarker && pages < maxPages);
+      } catch (verErr) {
+        const verStatus = verErr?.$metadata?.httpStatusCode;
+        if (verStatus !== 403 && verStatus !== 404 && verErr?.name !== 'AccessDenied') {
+          logger.warn(`S3 version cleanup warning for "${objectKey}": ${verErr.message}`);
+        }
+      }
+    }
+
+    return { deleted: true, key: objectKey, deletedVersions };
+  } catch (err) {
+    const statusCode = err?.$metadata?.httpStatusCode;
+    const errName = String(err?.name || err?.Code || '');
+    if (statusCode === 404 || errName === 'NoSuchKey' || errName === 'NotFound') {
+      return { deleted: true, alreadyMissing: true, key: objectKey, deletedVersions: 0 };
+    }
+    logger.warn(`Temporary archive deletion failed for "${objectKey}": ${err.message}`);
+    return { deleted: false, key: objectKey, reason: err.message || 'S3_DELETE_FAILED' };
   }
 };
 
@@ -261,4 +502,9 @@ module.exports = {
   getSignedS3Url,
   getS3ReadUrl,
   getS3ObjectStream,
+  headS3Object,
+  getSignedS3DownloadUrl,
+  createS3MultipartUploadStream,
+  deleteTemporaryArchive,
+  sanitizeContentDispositionFilename,
 };

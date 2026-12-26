@@ -1,130 +1,99 @@
-/**
- * Course Backup Helper
- *
- * Downloads an entire course as a ZIP file with the folder hierarchy:
- *   CourseName/
- *   ├── course-image.{ext}
- *   ├── manifest.json
- *   ├── ChapterTitle/
- *   │   ├── chapter-image.{ext}
- *   │   ├── ClassTitle/
- *   │   │   ├── thumbnail.{ext}
- *   │   │   ├── video.mp4            (S3 videos only)
- *   │   │   ├── video-info.json      (VdoCipher metadata)
- *   │   │   ├── ExerciseTitle/
- *   │   │   │   └── exercise-file.{ext}
- *
- * - S3 assets are streamed directly into the archive (no temp files).
- * - VdoCipher (DRM) videos cannot be downloaded as raw files;
- *   a video-info.json with metadata is included instead.
- */
+'use strict';
 
 const archiver = require('archiver');
 const path = require('path');
 const db = require('../config/connection');
 const collection = require('../config/collections');
 const { ObjectId } = require('mongodb');
-const { getS3ObjectStream, extractPathFromUrl } = require('../config/s3-storage');
+const { getS3ObjectStream, headS3Object } = require('../config/s3-storage');
 const vdocipherHelper = require('./vdocipher-helper');
+const downloadSourceHelper = require('./download-source-helper');
 
-// ─── Helpers ──────────────────────────────────────────────
+const sanitizeName = (name) => downloadSourceHelper.sanitizeZipSegment(name, 'Untitled');
 
-/**
- * Sanitize a name for use as a filesystem folder/file name.
- * Removes characters that are unsafe in file paths.
- */
-const sanitizeName = (name) => {
-  if (!name || typeof name !== 'string') return 'Untitled';
-  return name
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')   // Remove illegal FS chars
-    .replace(/\.{2,}/g, '.')                   // Collapse dots
-    .replace(/\s+/g, ' ')                      // Collapse whitespace
-    .trim()
-    || 'Untitled';
-};
+const getExtFromKey = (key, fallback = '') => downloadSourceHelper.getExtFromStorageRef(key, fallback);
 
 /**
- * Extract file extension from an S3 key or URL.
- * Falls back to the provided default.
+ * Append a readable stream to the archive sequentially with strict error/abort handling.
  */
-const getExtFromKey = (key, fallback = '') => {
-  if (!key || typeof key !== 'string') return fallback;
+const appendStreamFile = (archive, stream, archivePath, { store = false, activeStreams, onAbort } = {}) => {
+  return new Promise((resolve) => {
+    let settled = false;
+    let streamFinished = false;
+    if (activeStreams && stream) activeStreams.add(stream);
 
-  // Try the S3 object key first
-  const objKey = extractPathFromUrl(key);
-  if (objKey) {
-    const ext = path.extname(objKey).toLowerCase();
-    if (ext) return ext;
-  }
+    const cleanupListeners = () => {
+      if (activeStreams && stream) activeStreams.delete(stream);
+      archive.removeListener('entry', onEntry);
+      archive.removeListener('error', onArchiveError);
+      stream?.removeListener?.('error', onStreamError);
+      stream?.removeListener?.('end', onStreamEnd);
+    };
 
-  // Try the raw value
-  try {
-    const ext = path.extname(new URL(key).pathname).toLowerCase();
-    if (ext) return ext;
-  } catch {
-    const ext = path.extname(key).toLowerCase();
-    if (ext) return ext;
-  }
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (!ok) {
+        cleanupListeners();
+      }
+      resolve(ok);
+    };
 
-  return fallback;
-};
-
-/**
- * Append a readable stream to the archive and wait for the entry to finish.
- * Ensures sequential streaming for large video files without memory accumulation.
- */
-const appendStreamFile = (archive, stream, archivePath) => {
-  return new Promise((resolve, reject) => {
+    const onStreamEnd = () => {
+      streamFinished = true;
+      cleanupListeners();
+    };
     const onEntry = (entry) => {
       if (entry.name === archivePath) {
-        cleanup();
-        resolve(true);
+        finish(true);
       }
     };
-    const onError = (err) => {
-      cleanup();
+    const onArchiveError = (err) => {
       console.warn(`⚠️ Backup: error writing entry "${archivePath}":`, err.message);
-      resolve(false);
+      if (typeof onAbort === 'function') onAbort();
+      finish(false);
     };
-    const cleanup = () => {
-      archive.removeListener('entry', onEntry);
-      archive.removeListener('error', onError);
+    const onStreamError = (err) => {
+      console.warn(`⚠️ Backup: source stream failed for "${archivePath}":`, err.message);
+      try { stream.destroy(); } catch {}
+      if (!streamFinished) {
+        try { archive.abort(); } catch {}
+        if (typeof onAbort === 'function') onAbort();
+      }
+      finish(false);
     };
 
     archive.on('entry', onEntry);
-    archive.on('error', onError);
-    archive.append(stream, { name: archivePath });
+    archive.on('error', onArchiveError);
+    if (stream && typeof stream.on === 'function') {
+      stream.on('error', onStreamError);
+      stream.once('end', onStreamEnd);
+    }
+    archive.append(stream, { name: archivePath, store: Boolean(store) });
   });
 };
 
-/**
- * Append an S3-stored file to the archive.
- * Returns true if the file was successfully appended.
- */
-const appendS3File = async (archive, s3Key, archivePath) => {
+const appendS3File = async (archive, s3Key, archivePath, options = {}) => {
   if (!s3Key) return false;
-
   try {
     const result = await getS3ObjectStream(s3Key);
     if (!result || !result.stream) return false;
-
-    return await appendStreamFile(archive, result.stream, archivePath);
+    return await appendStreamFile(archive, result.stream, archivePath, options);
   } catch (err) {
     console.warn(`⚠️ Backup: could not stream S3 file "${s3Key}":`, err.message);
     return false;
   }
 };
 
-// ─── Main Export ──────────────────────────────────────────
-
 /**
  * Stream a course backup as a ZIP directly to the Express response.
+ * Uses ZIP64, HLS-safe original source resolution, and upstream stream abort on client disconnect.
  *
- * @param {string} courseId  - MongoDB ObjectId string
+ * @param {string} courseId - MongoDB ObjectId string
  * @param {import('express').Response} res - Express response
+ * @returns {Promise<{aborted: boolean, filesIncluded: number, unavailableFiles: number}>}
  */
 const downloadCourseBackup = async (courseId, res) => {
-  // 1. Fetch the raw course document (no URL decoration)
   const course = await db.get()
     .collection(collection.COURSE_COLLECTION)
     .findOne({ _id: new ObjectId(courseId) });
@@ -136,15 +105,31 @@ const downloadCourseBackup = async (courseId, res) => {
   const courseName = sanitizeName(course.name);
   const zipFileName = `${courseName}-backup.zip`;
 
-  // 2. Set response headers for ZIP download
   res.setHeader('Content-Type', 'application/zip');
   res.setHeader(
     'Content-Disposition',
     `attachment; filename="${encodeURIComponent(zipFileName)}"`
   );
 
-  // 3. Create archive and pipe to response
-  const archive = archiver('zip', { zlib: { level: 5 } });
+  const archive = archiver('zip', { zlib: { level: 1 }, forceZip64: true });
+  const activeStreams = new Set();
+  let clientAborted = false;
+
+  const abortActiveStreams = () => {
+    clientAborted = true;
+    for (const s of activeStreams) {
+      try { s.destroy(); } catch {}
+    }
+    activeStreams.clear();
+    try { archive.abort(); } catch {}
+  };
+
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      abortActiveStreams();
+    }
+  };
+  res.on('close', onResClose);
 
   archive.on('error', (err) => {
     console.error('❌ Archive error:', err.message);
@@ -159,128 +144,158 @@ const downloadCourseBackup = async (courseId, res) => {
 
   archive.pipe(res);
 
-  // 4. Course-level image
-  if (course.image) {
-    const ext = getExtFromKey(course.image, '.jpg');
-    await appendS3File(archive, course.image, `${courseName}/course-image${ext}`);
-  }
-
-  // 5. Walk chapters → classes → exercises
-  const chapters = (course.chapters || []).sort((a, b) => (a.order || 0) - (b.order || 0));
   let totalClasses = 0;
   let totalExercises = 0;
   let totalFiles = 0;
+  const unavailableAssets = [];
 
-  for (let chIdx = 0; chIdx < chapters.length; chIdx++) {
-    const chapter = chapters[chIdx];
-    const chapterName = sanitizeName(chapter.title || chapter.name);
-    const chapterPath = `${courseName}/${String(chIdx + 1).padStart(2, '0')}-${chapterName}`;
-
-    // Chapter image
-    if (chapter.imageName) {
-      const ext = getExtFromKey(chapter.imageName, '.jpg');
-      const ok = await appendS3File(archive, chapter.imageName, `${chapterPath}/chapter-image${ext}`);
+  try {
+    if (course.image && !clientAborted) {
+      const ext = getExtFromKey(course.image, '.jpg');
+      const ok = await appendS3File(archive, course.image, `${courseName}/course-image${ext}`, { activeStreams, onAbort: abortActiveStreams });
       if (ok) totalFiles++;
     }
 
-    const classes = (chapter.classes || []).sort((a, b) => (a.order || 0) - (b.order || 0));
+    const chapters = [...(course.chapters || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
+    const chapterSeen = new Set();
 
-    for (let clIdx = 0; clIdx < classes.length; clIdx++) {
-      const classData = classes[clIdx];
-      const className = sanitizeName(classData.title);
-      const classPath = `${chapterPath}/${String(clIdx + 1).padStart(2, '0')}-${className}`;
-      totalClasses++;
+    for (let chIdx = 0; chIdx < chapters.length && !clientAborted; chIdx++) {
+      const chapter = chapters[chIdx];
+      const chapterBase = `${String(chIdx + 1).padStart(2, '0')} - ${sanitizeName(chapter.title || chapter.name)}`;
+      const chapterFolder = downloadSourceHelper.dedupeEntryName(chapterSeen, chapterBase);
+      const chapterPath = `${courseName}/${chapterFolder}`;
 
-      // Class thumbnail
-      if (classData.thumbnail) {
-        const ext = getExtFromKey(classData.thumbnail, '.jpg');
-        const ok = await appendS3File(archive, classData.thumbnail, `${classPath}/thumbnail${ext}`);
+      if (chapter.imageName && !clientAborted) {
+        const ext = getExtFromKey(chapter.imageName, '.jpg');
+        const ok = await appendS3File(archive, chapter.imageName, `${chapterPath}/chapter-image${ext}`, { activeStreams, onAbort: abortActiveStreams });
         if (ok) totalFiles++;
       }
 
-      // Class video
-      if (classData.videoSource === 's3' && classData.videoUrl) {
-        // ─── S3 video: stream directly ───
-        const ext = getExtFromKey(classData.videoUrl, '.mp4');
-        const ok = await appendS3File(archive, classData.videoUrl, `${classPath}/video${ext}`);
-        if (ok) totalFiles++;
-      } else if (classData.videoId) {
-        // ─── VdoCipher video: try to download, fall back to metadata ───
-        let videoDownloaded = false;
+      const classes = [...(chapter.classes || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
+      const classSeen = new Set();
 
-        try {
-          const videoStream = await vdocipherHelper.getVideoDownloadStream(classData.videoId);
-          if (videoStream && videoStream.stream) {
-            const ok = await appendStreamFile(archive, videoStream.stream, `${classPath}/video.mp4`);
-            if (ok) {
-              videoDownloaded = true;
-              totalFiles++;
-            }
-          }
-        } catch (err) {
-          console.warn(`⚠️ Backup: VdoCipher download failed for ${classData.videoId}:`, err.message);
-        }
+      for (let clIdx = 0; clIdx < classes.length && !clientAborted; clIdx++) {
+        const classData = classes[clIdx];
+        const classBase = `${String(clIdx + 1).padStart(2, '0')} - ${sanitizeName(classData.title)}`;
+        const classFolder = downloadSourceHelper.dedupeEntryName(classSeen, classBase);
+        const classPath = `${chapterPath}/${classFolder}`;
+        totalClasses++;
 
-        // Always include metadata, whether video was downloaded or not
-        const videoInfo = await vdocipherHelper.getVideoInfo(classData.videoId);
-        const metaJson = JSON.stringify({
-          source: 'vdocipher',
-          videoId: classData.videoId,
-          title: classData.title,
-          videoDownloaded,
-          info: videoInfo || { note: 'Could not fetch video details' },
-          note: videoDownloaded
-            ? 'Video file was successfully downloaded and included in this backup.'
-            : 'This video is DRM-protected on VdoCipher. The video file could not be downloaded programmatically. Use the VdoCipher dashboard (Config > Advanced) to download the original file manually.'
-        }, null, 2);
-
-        archive.append(metaJson, { name: `${classPath}/video-info.json` });
-        if (!videoDownloaded) totalFiles++;
-      }
-
-      // Class exercises
-      const exercises = classData.exercises || [];
-      for (const exercise of exercises) {
-        totalExercises++;
-        const exName = sanitizeName(exercise.title);
-        const exPath = `${classPath}/${exName}`;
-
-        if (exercise.file) {
-          const ext = getExtFromKey(exercise.file, '.pdf');
-          const fileName = `${exName}${ext}`;
-          const ok = await appendS3File(archive, exercise.file, `${exPath}/${fileName}`);
+        if (classData.thumbnail && !clientAborted) {
+          const ext = getExtFromKey(classData.thumbnail, '.jpg');
+          const ok = await appendS3File(archive, classData.thumbnail, `${classPath}/thumbnail${ext}`, { activeStreams, onAbort: abortActiveStreams });
           if (ok) totalFiles++;
         }
+
+        // Resolve original video cleanly using download-source-helper (never packages .m3u8 manifests)
+        if (!clientAborted) {
+          const resolvedVideo = await downloadSourceHelper.resolveClassVideoSource(classData, {
+            courseType: course.type || 'recording',
+            probeProvider: true,
+            headFn: headS3Object,
+            vdoHelper: vdocipherHelper,
+          });
+
+          if (resolvedVideo.eligible && resolvedVideo.storageKey) {
+            const ok = await appendS3File(
+              archive,
+              resolvedVideo.storageKey,
+              `${classPath}/video${resolvedVideo.ext || '.mp4'}`,
+              { store: true, activeStreams, onAbort: abortActiveStreams }
+            );
+            if (ok) totalFiles++;
+            else unavailableAssets.push({ classId: String(classData._id), title: classData.title, reason: 'S3_STREAM_FAILED' });
+          } else if (resolvedVideo.eligible && resolvedVideo.provider === 'vdocipher' && resolvedVideo.videoId) {
+            const vdoStream = await vdocipherHelper.getVideoDownloadStream(resolvedVideo.videoId);
+            if (vdoStream && vdoStream.stream) {
+              const ok = await appendStreamFile(
+                archive,
+                vdoStream.stream,
+                `${classPath}/video${resolvedVideo.ext || '.mp4'}`,
+                { store: true, activeStreams, onAbort: abortActiveStreams }
+              );
+              if (ok) totalFiles++;
+              else unavailableAssets.push({ classId: String(classData._id), title: classData.title, reason: 'PROVIDER_STREAM_FAILED' });
+            } else {
+              unavailableAssets.push({ classId: String(classData._id), title: classData.title, reason: 'DRM_PROTECTED_NO_DOWNLOADABLE_ORIGINAL' });
+            }
+          } else {
+            unavailableAssets.push({
+              classId: String(classData._id),
+              title: classData.title,
+              reason: resolvedVideo.reason || 'UNAVAILABLE',
+            });
+            const metaJson = JSON.stringify({
+              source: classData.videoSource || 'unknown',
+              videoId: classData.videoId || null,
+              title: classData.title,
+              videoDownloaded: false,
+              reason: resolvedVideo.reason || 'UNAVAILABLE',
+              note: resolvedVideo.provider === 'vdocipher'
+                ? 'This video is DRM-protected on VdoCipher and could not be exported programmatically.'
+                : 'Original source video could not be resolved for download.',
+            }, null, 2);
+            archive.append(metaJson, { name: `${classPath}/video-info.json` });
+          }
+        }
+
+        const exercises = [...(classData.exercises || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
+        const exSeen = new Set();
+        for (const exercise of exercises) {
+          if (clientAborted) break;
+          totalExercises++;
+          if (exercise.file) {
+            const ext = getExtFromKey(exercise.file, '.pdf');
+            const exFileName = downloadSourceHelper.dedupeEntryName(exSeen, sanitizeName(exercise.title), ext);
+            const isCompressed = ext === '.zip';
+            const ok = await appendS3File(archive, exercise.file, `${classPath}/exercises/${exFileName}`, {
+              store: isCompressed,
+              activeStreams,
+              onAbort: abortActiveStreams,
+            });
+            if (ok) totalFiles++;
+          }
+        }
       }
     }
-  }
 
-  // 6. Manifest file with course metadata
-  const manifest = {
-    backupVersion: '1.0',
-    generatedAt: new Date().toISOString(),
-    course: {
-      id: String(course._id),
-      name: course.name,
-      type: course.type,
-      accessType: course.accessType,
-      fees: course.Total_Fees,
-      description: course.description,
-    },
-    stats: {
-      chapters: chapters.length,
-      classes: totalClasses,
-      exercises: totalExercises,
-      filesIncluded: totalFiles,
+    if (!clientAborted) {
+      const manifest = {
+        backupVersion: '2.0',
+        generatedAt: new Date().toISOString(),
+        course: {
+          id: String(course._id),
+          name: course.name,
+          type: course.type,
+          accessType: course.accessType,
+          fees: course.Total_Fees,
+          description: course.description,
+        },
+        stats: {
+          chapters: chapters.length,
+          classes: totalClasses,
+          exercises: totalExercises,
+          filesIncluded: totalFiles,
+          unavailableVideos: unavailableAssets.length,
+        },
+        unavailableAssets,
+      };
+
+      archive.append(JSON.stringify(manifest, null, 2), {
+        name: `${courseName}/manifest.json`,
+      });
+
+      await archive.finalize();
     }
-  };
 
-  archive.append(JSON.stringify(manifest, null, 2), {
-    name: `${courseName}/manifest.json`
-  });
-
-  // 7. Finalize — this will flush all remaining data and end the response
-  await archive.finalize();
+    return {
+      aborted: clientAborted,
+      filesIncluded: totalFiles,
+      unavailableFiles: unavailableAssets.length,
+    };
+  } finally {
+    res.removeListener('close', onResClose);
+  }
 };
 
 module.exports = {

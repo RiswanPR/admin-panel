@@ -1,0 +1,302 @@
+<div class="container-fluid mt-4 mb-5">
+
+  <!-- HERO HEADER -->
+  <div class="hero-card mb-4" style="background: linear-gradient(135deg, #12314c 0%, #0a1f33 100%); border: 1px solid rgba(159, 213, 178, 0.22); border-radius: 24px; padding: 28px; box-shadow: var(--shadow);">
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-3">
+      <div>
+        <small class="d-block mb-1 fw-semibold" style="color: #9fd5b2;">Super Admin Vault</small>
+        <h2 class="text-white fw-bold m-0">Download Center</h2>
+        <span class="badge mt-2" style="background: rgba(159, 213, 178, 0.16); color: #9fd5b2; border: 1px solid rgba(159, 213, 178, 0.35);">
+          Max Archive: {{limits.maxArchiveHuman}} &middot; Auto-Expiry: {{limits.archiveTtlHours}}h
+        </span>
+      </div>
+      <div class="d-flex gap-2">
+        <a href="/courses" class="btn btn-light btn-sm px-3">
+          <i class="fa-solid fa-layer-group me-1"></i>Browse Courses
+        </a>
+        <button type="button" id="dlRefreshBtn" class="btn btn-outline-light btn-sm px-3">
+          <i class="fa-solid fa-rotate me-1"></i>Refresh
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SUMMARY KPIS -->
+  <div class="row g-3 mb-4">
+    <div class="col-md-3 col-6">
+      <div class="card p-3" style="background:var(--surface);border:1px solid var(--border);border-radius:16px;">
+        <small class="text-muted">Active Jobs</small>
+        <strong class="fs-3" id="dlStatActive">{{summary.activeCount}}</strong>
+      </div>
+    </div>
+    <div class="col-md-3 col-6">
+      <div class="card p-3" style="background:var(--surface);border:1px solid var(--border);border-radius:16px;">
+        <small class="text-muted">Ready Downloads</small>
+        <strong class="fs-3 text-success" id="dlStatReady">{{summary.readyCount}}</strong>
+      </div>
+    </div>
+    <div class="col-md-3 col-6">
+      <div class="card p-3" style="background:var(--surface);border:1px solid var(--border);border-radius:16px;">
+        <small class="text-muted">Partial Downloads</small>
+        <strong class="fs-3 text-warning" id="dlStatPartial">{{summary.partialCount}}</strong>
+      </div>
+    </div>
+    <div class="col-md-3 col-6">
+      <div class="card p-3" style="background:var(--surface);border:1px solid var(--border);border-radius:16px;">
+        <small class="text-muted">Failed Jobs</small>
+        <strong class="fs-3 text-danger" id="dlStatFailed">{{summary.failedCount}}</strong>
+      </div>
+    </div>
+  </div>
+
+  <!-- STATUS FILTER -->
+  <form method="GET" action="/admin/downloads" class="toolbar-card mb-4" style="background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:16px;">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 w-100">
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        <label for="dlStatusFilter" class="small text-muted fw-semibold mb-0">Filter Status:</label>
+        <select id="dlStatusFilter" name="status" class="form-select form-select-sm" style="width:180px;">
+          <option value="all" {{#ifEquals filters.status 'all'}}selected{{/ifEquals}}>All Statuses</option>
+          <option value="QUEUED" {{#ifEquals filters.status 'QUEUED'}}selected{{/ifEquals}}>Queued</option>
+          <option value="PROCESSING" {{#ifEquals filters.status 'PROCESSING'}}selected{{/ifEquals}}>Processing</option>
+          <option value="COMPLETED" {{#ifEquals filters.status 'COMPLETED'}}selected{{/ifEquals}}>Completed</option>
+          <option value="PARTIAL" {{#ifEquals filters.status 'PARTIAL'}}selected{{/ifEquals}}>Partial</option>
+          <option value="FAILED" {{#ifEquals filters.status 'FAILED'}}selected{{/ifEquals}}>Failed</option>
+          <option value="CANCELLED" {{#ifEquals filters.status 'CANCELLED'}}selected{{/ifEquals}}>Cancelled</option>
+          <option value="EXPIRED" {{#ifEquals filters.status 'EXPIRED'}}selected{{/ifEquals}}>Expired</option>
+        </select>
+        <button type="submit" class="btn btn-primary btn-sm">Apply</button>
+      </div>
+      <small class="text-muted" id="dlPollingStatusLabel">
+        {{#if (gt summary.activeCount 0)}}Auto-updating active jobs...{{else}}Idle{{/if}}
+      </small>
+    </div>
+  </form>
+
+  <!-- JOBS TABLE -->
+  {{#if jobs.length}}
+  <div class="table-responsive" style="background:var(--surface);border:1px solid var(--border);border-radius:16px;">
+    <table class="table premium-table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>Job</th>
+          <th>Target</th>
+          <th>Progress</th>
+          <th>Archive Size</th>
+          <th>Status</th>
+          <th>Expires</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody id="dlJobsTbody">
+        {{#each jobs}}
+        <tr data-job-id="{{this._id}}" data-job-status="{{this.status}}">
+          <td>
+            <strong class="d-block">{{this.jobCode}}</strong>
+            <small class="text-muted text-uppercase">{{this.scope}} &middot; Try #{{this.attempt}}</small>
+          </td>
+          <td>
+            <strong class="d-block">{{this.courseName}}</strong>
+            <small class="text-muted d-block">{{this.chapterTitle}}{{#if this.classTitle}} / {{this.classTitle}}{{/if}}</small>
+          </td>
+          <td style="min-width:170px;">
+            <div class="progress mb-1" style="height:6px;background:var(--progress-bg);">
+              <div class="progress-bar" style="width:{{this.stats.progressPercent}}%;"></div>
+            </div>
+            <small class="text-muted">
+              {{this.stats.processedFileCount}} / {{this.stats.availableFileCount}} files
+              {{#if (gt this.stats.unavailableFileCount 0)}}&middot; {{this.stats.unavailableFileCount}} unavail{{/if}}
+            </small>
+          </td>
+          <td>
+            {{#if this.archiveSizeHuman}}
+            <strong>{{this.archiveSizeHuman}}</strong>
+            {{else}}
+            <span class="text-muted small">Est. {{this.estimatedHuman}}</span>
+            {{/if}}
+          </td>
+          <td>
+            <span class="badge {{#ifEquals this.status 'COMPLETED'}}bg-success{{else ifEquals this.status 'PARTIAL'}}bg-warning text-dark{{else ifEquals this.status 'FAILED'}}bg-danger{{else ifEquals this.status 'PROCESSING'}}bg-primary{{else}}bg-secondary{{/ifEquals}}">
+              {{this.status}}
+            </span>
+            {{#if this.failureReason}}
+            <small class="d-block text-danger mt-1" style="max-width:220px;">{{this.failureReason}}</small>
+            {{/if}}
+          </td>
+          <td class="small text-nowrap">
+            {{#if this.expiresAt}}{{formatDateTime this.expiresAt}}{{else}}—{{/if}}
+          </td>
+          <td>
+            <div class="d-flex flex-wrap gap-1">
+              {{#if this.isDownloadReady}}
+              <button type="button" class="btn btn-success btn-sm btn-dl-fetch-link" data-job-id="{{this._id}}">
+                <i class="fa-solid fa-download me-1"></i>Download
+              </button>
+              {{/if}}
+              {{#if (or (eq this.status 'QUEUED') (eq this.status 'PROCESSING'))}}
+              <button type="button" class="btn btn-outline-danger btn-sm btn-dl-cancel" data-job-id="{{this._id}}">
+                Cancel
+              </button>
+              {{/if}}
+              {{#if (or (eq this.status 'FAILED') (eq this.status 'PARTIAL') (eq this.status 'CANCELLED') (eq this.status 'EXPIRED'))}}
+              <button type="button" class="btn btn-outline-primary btn-sm btn-dl-retry" data-job-id="{{this._id}}">
+                Retry
+              </button>
+              {{/if}}
+              {{#if this.unavailableItemsPreview.length}}
+              <button type="button" class="btn btn-outline-secondary btn-sm btn-dl-details" data-job-id="{{this._id}}">
+                Details ({{this.unavailableItemsPreview.length}})
+              </button>
+              {{/if}}
+            </div>
+          </td>
+        </tr>
+        {{/each}}
+      </tbody>
+    </table>
+  </div>
+
+  {{#if (gt pagination.totalPages 1)}}
+  <div class="d-flex justify-content-between align-items-center mt-3">
+    <small class="text-muted">Page {{pagination.page}} of {{pagination.totalPages}} ({{pagination.total}} jobs)</small>
+    <div class="d-flex gap-2">
+      {{#if pagination.hasPrev}}
+      <a href="/admin/downloads?page={{pagination.prevPage}}&status={{encodeURIComponent filters.status}}" class="btn btn-outline-secondary btn-sm">Previous</a>
+      {{/if}}
+      {{#if pagination.hasNext}}
+      <a href="/admin/downloads?page={{pagination.nextPage}}&status={{encodeURIComponent filters.status}}" class="btn btn-outline-secondary btn-sm">Next</a>
+      {{/if}}
+    </div>
+  </div>
+  {{/if}}
+
+  {{else}}
+  <div class="card p-5 text-center" style="background:var(--surface);border:1px solid var(--border);border-radius:18px;">
+    <i class="fa-solid fa-box-archive fa-2x text-muted mb-3"></i>
+    <h5>No Download Jobs Yet</h5>
+    <p class="text-muted small mb-0">Start a chapter or class archive from Academy Courses, Chapters, or Classes.</p>
+  </div>
+  {{/if}}
+</div>
+
+<!-- UNAVAILABLE DETAILS MODAL -->
+<div class="modal fade" id="dlJobDetailsModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content" style="background:var(--surface);color:var(--text);border:1px solid var(--border);">
+      <div class="modal-header" style="border-bottom:1px solid var(--border);">
+        <h5 class="modal-title fw-bold">Unavailable Asset Breakdown</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" data-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body" id="dlJobDetailsBody"></div>
+    </div>
+  </div>
+</div>
+
+<script id="dlInitialJobsPayload" type="application/json">{{{safeJson jobs}}}</script>
+<script>
+(function () {
+  var jobsList = [];
+  try {
+    jobsList = JSON.parse(document.getElementById('dlInitialJobsPayload')?.textContent || '[]');
+  } catch (e) { jobsList = []; }
+
+  var jobMap = new Map();
+  jobsList.forEach(function (j) { jobMap.set(String(j._id), j); });
+
+  function hasActiveJobs() {
+    return Array.from(jobMap.values()).some(function (j) {
+      return j.status === 'QUEUED' || j.status === 'PROCESSING';
+    });
+  }
+
+  async function mintAndDownload(jobId, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var res = await fetch('/admin/downloads/jobs/' + encodeURIComponent(jobId) + '/download-link', {
+        method: 'POST',
+        headers: { 'Accept': 'application/json' },
+      });
+      var data = await res.json();
+      if (!res.ok || !data.success || !data.downloadUrl) {
+        throw new Error(data.message || 'Unable to generate archive download link.');
+      }
+      var a = document.createElement('a');
+      a.href = data.downloadUrl;
+      a.rel = 'noreferrer noopener';
+      a.download = data.filename || '';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (err) {
+      if (window.Swal) Swal.fire('Download Error', err.message, 'error');
+      else alert(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function postJobAction(jobId, action) {
+    try {
+      var res = await fetch('/admin/downloads/jobs/' + encodeURIComponent(jobId) + '/' + action, {
+        method: 'POST',
+        headers: { 'Accept': 'application/json' },
+      });
+      var data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || ('Unable to ' + action + ' job.'));
+      }
+      window.location.reload();
+    } catch (err) {
+      if (window.Swal) Swal.fire('Action Failed', err.message, 'error');
+      else alert(err.message);
+    }
+  }
+
+  document.addEventListener('click', function (e) {
+    var dlBtn = e.target.closest('.btn-dl-fetch-link');
+    if (dlBtn) {
+      mintAndDownload(dlBtn.dataset.jobId, dlBtn);
+      return;
+    }
+    var cancelBtn = e.target.closest('.btn-dl-cancel');
+    if (cancelBtn) {
+      postJobAction(cancelBtn.dataset.jobId, 'cancel');
+      return;
+    }
+    var retryBtn = e.target.closest('.btn-dl-retry');
+    if (retryBtn) {
+      postJobAction(retryBtn.dataset.jobId, 'retry');
+      return;
+    }
+    var detailsBtn = e.target.closest('.btn-dl-details');
+    if (detailsBtn) {
+      var job = jobMap.get(String(detailsBtn.dataset.jobId));
+      var body = document.getElementById('dlJobDetailsBody');
+      if (body && job) {
+        var ul = document.createElement('ul');
+        ul.className = 'small mb-0 ps-3';
+        (job.unavailableItemsPreview || []).forEach(function (item) {
+          var li = document.createElement('li');
+          li.className = 'mb-1';
+          li.textContent = (item.classTitle || 'Item') + ' [' + item.assetType + ']: ' + item.reasonCode + ' — ' + (item.message || '');
+          ul.appendChild(li);
+        });
+        body.replaceChildren(ul);
+        var modalEl = document.getElementById('dlJobDetailsModal');
+        if (window.bootstrap && window.bootstrap.Modal) window.bootstrap.Modal.getOrCreateInstance(modalEl).show();
+      }
+    }
+  });
+
+  var refreshBtn = document.getElementById('dlRefreshBtn');
+  if (refreshBtn) {
+    refreshBtn.addEventListener('click', function () { window.location.reload(); });
+  }
+
+  // Poll active jobs every 4s ONLY when active jobs exist, tab is visible, and no modal is open
+  setInterval(function () {
+    if (document.visibilityState === 'hidden' || !hasActiveJobs()) return;
+    if (document.querySelector('.modal.show')) return;
+    window.location.reload();
+  }, 4000);
+})();
+</script>
