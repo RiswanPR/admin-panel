@@ -142,9 +142,9 @@
                 Retry
               </button>
               {{/if}}
-              {{#if this.unavailableItemsPreview.length}}
+              {{#if (or this.unavailableItemsPreview.length this.failedItemsPreview.length)}}
               <button type="button" class="btn btn-outline-secondary btn-sm btn-dl-details" data-job-id="{{this._id}}">
-                Details ({{this.unavailableItemsPreview.length}})
+                Details
               </button>
               {{/if}}
             </div>
@@ -272,15 +272,48 @@
       var job = jobMap.get(String(detailsBtn.dataset.jobId));
       var body = document.getElementById('dlJobDetailsBody');
       if (body && job) {
-        var ul = document.createElement('ul');
-        ul.className = 'small mb-0 ps-3';
-        (job.unavailableItemsPreview || []).forEach(function (item) {
-          var li = document.createElement('li');
-          li.className = 'mb-1';
-          li.textContent = (item.classTitle || 'Item') + ' [' + item.assetType + ']: ' + item.reasonCode + ' — ' + (item.message || '');
-          ul.appendChild(li);
-        });
-        body.replaceChildren(ul);
+        var wrapper = document.createElement('div');
+        if (job.failureReason) {
+          var reasonBox = document.createElement('div');
+          reasonBox.className = 'alert alert-danger py-2 px-3 small mb-3';
+          reasonBox.textContent = 'Job failure: ' + job.failureReason;
+          wrapper.appendChild(reasonBox);
+        }
+
+        function appendSection(headingText, items) {
+          if (!items || !items.length) return;
+          var h = document.createElement('div');
+          h.className = 'fw-semibold small mb-1';
+          h.textContent = headingText + ' (' + items.length + ')';
+          wrapper.appendChild(h);
+
+          var ul = document.createElement('ul');
+          ul.className = 'small mb-3 ps-3';
+          items.forEach(function (item) {
+            var li = document.createElement('li');
+            li.className = 'mb-1';
+            var code = item.reasonCode || item.reason || 'UNAVAILABLE';
+            var diagParts = [];
+            if (item.statusCode) diagParts.push('HTTP ' + item.statusCode);
+            if (item.redirectHostname) diagParts.push('host: ' + item.redirectHostname);
+            var diagSuffix = diagParts.length ? ' (' + diagParts.join(', ') + ')' : '';
+            li.textContent = (item.classTitle || 'Item') + ' [' + (item.assetType || 'asset') + ']: ' + code + diagSuffix + (item.message ? ' — ' + item.message : '');
+            ul.appendChild(li);
+          });
+          wrapper.appendChild(ul);
+        }
+
+        appendSection('Failed During Export', job.failedItemsPreview || []);
+        appendSection('Unavailable Before Export', job.unavailableItemsPreview || []);
+
+        if (!wrapper.childNodes.length) {
+          var emptyNote = document.createElement('p');
+          emptyNote.className = 'text-muted small mb-0';
+          emptyNote.textContent = 'No item-level breakdown recorded.';
+          wrapper.appendChild(emptyNote);
+        }
+
+        body.replaceChildren(wrapper);
         var modalEl = document.getElementById('dlJobDetailsModal');
         if (window.bootstrap && window.bootstrap.Modal) window.bootstrap.Modal.getOrCreateInstance(modalEl).show();
       }

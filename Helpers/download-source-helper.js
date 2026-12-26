@@ -181,6 +181,7 @@ const resolveClassVideoSource = async (
   {
     courseType = 'recording',
     probeProvider = true,
+    verifyExportLink = true,
     headFn = headS3Object,
     vdoHelper = vdocipherHelper,
   } = {}
@@ -313,7 +314,7 @@ const resolveClassVideoSource = async (
       };
     }
 
-    const probe = await vdoHelper.inspectDownloadEligibility(classDoc.videoId);
+    const probe = await vdoHelper.inspectDownloadEligibility(classDoc.videoId, { verifyExportLink });
     if (probe && probe.eligible && probe.fileId) {
       const ext = probe.ext || '.mp4';
       return {
@@ -327,6 +328,7 @@ const resolveClassVideoSource = async (
         contentType: getMimeTypeForExt(ext, 'video/mp4'),
         sizeBytes: probe.sizeBytes ?? (Number(classDoc.videoSizeBytes) || null),
         originalFilename: classDoc.originalFilename || null,
+        diagnostics: probe.diagnostics || null,
       };
     }
 
@@ -335,6 +337,7 @@ const resolveClassVideoSource = async (
       reason: probe?.reason || 'DRM_PROTECTED_NO_DOWNLOADABLE_ORIGINAL',
       provider: 'vdocipher',
       videoId: String(classDoc.videoId),
+      diagnostics: probe?.diagnostics || null,
     };
   }
 

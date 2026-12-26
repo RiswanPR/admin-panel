@@ -338,6 +338,10 @@ const processClaimedJob = async (
   let archive = null;
   let fatalReason = null;
   let escalatedForRetry = false;
+  const unavailableItems = [];
+  const failedItems = [];
+  let processedFileCount = 0;
+  let processedBytes = 0;
 
   try {
     // 1. Fetch fresh course/chapter/classes snapshot from DB
@@ -452,10 +456,6 @@ const processClaimedJob = async (
     const rootPrefix = `${courseFolder}/${chapterFolder}`;
 
     const includedEntries = [];
-    const unavailableItems = [];
-    const failedItems = [];
-    let processedFileCount = 0;
-    let processedBytes = 0;
     const classNameSeen = new Set();
 
     const checkCancelledOrLostFence = async () => {
@@ -561,6 +561,7 @@ const processClaimedJob = async (
         const vidSrc = await sourceHelper.resolveClassVideoSource(cls, {
           courseType: course.type || 'recording',
           probeProvider: true,
+          verifyExportLink: false,
           headFn,
           vdoHelper,
         });
@@ -568,7 +569,15 @@ const processClaimedJob = async (
         if (vidSrc.eligible && vidSrc.storageKey) {
           const s3Res = await getStreamFn(vidSrc.storageKey);
           if (!s3Res || !s3Res.stream) {
-            failedItems.push({ classId: String(cls._id), classTitle: cls.title, assetType: 'video', reason: 'S3_STREAM_OPEN_FAILED' });
+            failedItems.push({
+              classId: String(cls._id),
+              classTitle: cls.title,
+              assetType: 'video',
+              provider: vidSrc.provider || 's3',
+              reason: 'S3_STREAM_OPEN_FAILED',
+              reasonCode: 'S3_STREAM_OPEN_FAILED',
+              message: 'Unable to open S3 object stream.',
+            });
           } else {
             const ext = vidSrc.ext || '.mp4';
             const entryPath = `${classPath}/video${ext}`;
@@ -591,11 +600,24 @@ const processClaimedJob = async (
             await persistProgress();
           }
         } else if (vidSrc.eligible && vidSrc.provider === 'vdocipher' && vidSrc.videoId) {
-          const vdoRes = await vdoHelper.getVideoDownloadStream(vidSrc.videoId);
+          const vdoRes = typeof vdoHelper.getVideoDownloadStreamWithDiagnostics === 'function'
+            ? await vdoHelper.getVideoDownloadStreamWithDiagnostics(vidSrc.videoId, { fileIdOverride: vidSrc.vdoFileId })
+            : await vdoHelper.getVideoDownloadStream(vidSrc.videoId);
           if (!vdoRes || !vdoRes.stream) {
-            failedItems.push({ classId: String(cls._id), classTitle: cls.title, assetType: 'video', reason: 'PROVIDER_STREAM_OPEN_FAILED' });
+            const failReason = vdoRes?.reason || 'PROVIDER_STREAM_OPEN_FAILED';
+            failedItems.push({
+              classId: String(cls._id),
+              classTitle: cls.title,
+              assetType: 'video',
+              provider: 'vdocipher',
+              reason: failReason,
+              reasonCode: failReason,
+              statusCode: vdoRes?.diagnostics?.statusCode ?? null,
+              redirectHostname: vdoRes?.diagnostics?.redirectHostname || null,
+              message: downloadHelper.describeReason(failReason, 'vdocipher'),
+            });
           } else {
-            const ext = vidSrc.ext || '.mp4';
+            const ext = vdoRes.ext || vidSrc.ext || '.mp4';
             const entryPath = `${classPath}/video${ext}`;
             const { bytesRead, sha256 } = await appendValidatedEntry(archive, vdoRes.stream, entryPath, {
               store: true,
@@ -698,7 +720,8 @@ const processClaimedJob = async (
 
     // Never publish empty archive when zero real assets were packaged
     if (includedEntries.length === 0) {
-      fatalReason = 'NO_FILES_INCLUDED';
+      const topReason = failedItems[0]?.reasonCode || failedItems[0]?.reason || unavailableItems[0]?.reasonCode || '';
+      fatalReason = topReason ? `NO_FILES_INCLUDED (${topReason})` : 'NO_FILES_INCLUDED';
       await uploadHandle.abort();
       try { archive.abort(); } catch {}
       throw new Error('Zero files could be included in archive.');
@@ -863,6 +886,12 @@ const processClaimedJob = async (
           failureReason: isCancelled ? 'Cancelled by super administrator.' : cleanReason,
           completedAt: now,
           updatedAt: now,
+          'stats.processedFileCount': processedFileCount,
+          'stats.failedFileCount': failedItems.length,
+          'stats.unavailableFileCount': unavailableItems.length,
+          'stats.processedBytes': processedBytes,
+          unavailableItemsPreview: unavailableItems.slice(0, 50),
+          failedItemsPreview: failedItems.slice(0, 50),
           'worker.leaseExpiresAt': null,
         },
       };

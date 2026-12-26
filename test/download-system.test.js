@@ -1684,4 +1684,258 @@ describe('Super Admin Class & Chapter Download System (Phase 2)', () => {
     assert.strictEqual(bfSummary.conflictSkipped, 1);
     assert.strictEqual(bfSummary.updatedClasses, 0);
   });
+
+  test('VdoCipher export hotfix: HTTP 200 JSON redirect, 302 Location, exact host allowlist, preflight guard, sanitized logs & failure reasons', async () => {
+    const vdoHelper = require('../Helpers/vdocipher-helper');
+    const logger = require('../Helpers/logger');
+    const prevHosts = process.env.VDOCIPHER_TRUSTED_DOWNLOAD_HOSTS;
+    const prevSecret = process.env.VDOCIPHER_API_SECRET;
+    const origWarn = logger.warn;
+    const loggedWarnings = [];
+    logger.warn = (msg) => loggedWarnings.push(String(msg || ''));
+
+    try {
+      process.env.VDOCIPHER_API_SECRET = 'super-secret-vdo-api-key-never-log';
+      process.env.VDOCIPHER_TRUSTED_DOWNLOAD_HOSTS = 'vdo-ap-southeast.s3.ap-southeast-1.amazonaws.com';
+
+      const dnsPublic = async () => [{ address: '52.219.124.10', family: 4 }];
+      const signedQueryToken = 'X-Amz-Signature=SECRET_SIG_TOKEN_SHOULD_NEVER_LOG';
+
+      // 1. Official HTTP 200 JSON `{ redirect }` with missing `mime_type` but `format: "mov"` + `maxRedirects: 0`
+      let seenMaxRedirects = null;
+      const mockHttp200 = {
+        get: async (url, cfg) => {
+          if (url.endsWith('/files')) {
+            return {
+              status: 200,
+              data: [{ id: 45201569, name: 'Lesson1.mov', format: 'mov', size: 26101666, encryption_type: 'original', isDownloadable: true }],
+            };
+          }
+          seenMaxRedirects = cfg.maxRedirects;
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            data: { redirect: `https://vdo-ap-southeast.s3.ap-southeast-1.amazonaws.com/orig.mov?${signedQueryToken}` },
+          };
+        },
+      };
+
+      const elig200 = await vdoHelper.inspectDownloadEligibility('6e22c3fe1c1d4176b4a709a954d5cea6', {
+        verifyExportLink: true,
+        dnsLookupFn: dnsPublic,
+        httpClient: mockHttp200,
+      });
+      assert.strictEqual(elig200.eligible, true);
+      assert.strictEqual(elig200.ext, '.mov');
+      assert.strictEqual(elig200.sizeBytes, 26101666);
+      assert.strictEqual(elig200.diagnostics.statusCode, 200);
+      assert.strictEqual(elig200.diagnostics.redirectHostname, 'vdo-ap-southeast.s3.ap-southeast-1.amazonaws.com');
+      assert.strictEqual(seenMaxRedirects, 0);
+
+      // 2. HTTP 302 Location header support
+      const mockHttp302 = {
+        get: async (url, cfg) => {
+          if (url.endsWith('/files')) {
+            return { status: 200, data: [{ id: 'f302', format: 'mp4', size: 12345, encryption_type: 'original', isDownloadable: true }] };
+          }
+          assert.strictEqual(cfg.maxRedirects, 0);
+          return {
+            status: 302,
+            headers: { location: `https://vdo-ap-southeast.s3.ap-southeast-1.amazonaws.com/orig.mp4?${signedQueryToken}` },
+            data: '',
+          };
+        },
+      };
+      const link302 = await vdoHelper.getOfficialOriginalDownloadLink('vid302', null, {
+        returnDetailed: true,
+        dnsLookupFn: dnsPublic,
+        httpClient: mockHttp302,
+      });
+      assert.strictEqual(link302.ok, true);
+      assert.strictEqual(link302.diagnostics.statusCode, 302);
+      assert.strictEqual(link302.diagnostics.redirectHostname, 'vdo-ap-southeast.s3.ap-southeast-1.amazonaws.com');
+
+      // 3. Original export disabled
+      const resDisabled = await vdoHelper.inspectDownloadEligibility('vidDisabled', {
+        verifyExportLink: true,
+        httpClient: {
+          get: async () => ({ status: 200, data: [{ id: 1, encryption_type: 'original', isDownloadable: false }] }),
+        },
+      });
+      assert.strictEqual(resDisabled.eligible, false);
+      assert.strictEqual(resDisabled.reason, 'ORIGINAL_EXPORT_DISABLED');
+
+      // 4. Original file missing (only encoded DRM renditions present)
+      const resMissing = await vdoHelper.inspectDownloadEligibility('vidMissing', {
+        verifyExportLink: true,
+        httpClient: {
+          get: async () => ({ status: 200, data: [{ id: 2, encryption_type: 'cenc', isDownloadable: false }] }),
+        },
+      });
+      assert.strictEqual(resMissing.eligible, false);
+      assert.strictEqual(resMissing.reason, 'ORIGINAL_FILE_MISSING');
+
+      // 5. Untrusted redirect + sanitized warning check (never logs signed query or API secret!)
+      const resUntrusted = await vdoHelper.inspectDownloadEligibility('vidUntrusted', {
+        verifyExportLink: true,
+        dnsLookupFn: dnsPublic,
+        httpClient: {
+          get: async (url) => {
+            if (url.endsWith('/files')) {
+              return { status: 200, data: [{ id: 3, format: 'mp4', encryption_type: 'original', isDownloadable: true }] };
+            }
+            return {
+              status: 200,
+              data: { redirect: `https://unlisted-bucket.s3.ap-south-1.amazonaws.com/video.mp4?${signedQueryToken}` },
+            };
+          },
+        },
+      });
+      assert.strictEqual(resUntrusted.eligible, false);
+      assert.strictEqual(resUntrusted.reason, 'UNTRUSTED_REDIRECT');
+      assert.strictEqual(resUntrusted.diagnostics.redirectHostname, 'unlisted-bucket.s3.ap-south-1.amazonaws.com');
+
+      // 6. Missing redirect
+      const resNoRedir = await vdoHelper.inspectDownloadEligibility('vidEmptyRedirect', {
+        verifyExportLink: true,
+        httpClient: {
+          get: async (url) => {
+            if (url.endsWith('/files')) {
+              return { status: 200, data: [{ id: 4, format: 'mp4', encryption_type: 'original', isDownloadable: true }] };
+            }
+            return { status: 200, data: {} };
+          },
+        },
+      });
+      assert.strictEqual(resNoRedir.eligible, false);
+      assert.strictEqual(resNoRedir.reason, 'MISSING_REDIRECT');
+
+      // 7. Expired authorization (HTTP 403/410) & Provider API error (HTTP 400)
+      const resExpired = await vdoHelper.getOfficialOriginalDownloadLink('vidExpired', '4', {
+        returnDetailed: true,
+        httpClient: {
+          get: async () => {
+            const err = new Error('Forbidden');
+            err.response = { status: 410, data: { message: 'Download link expired' } };
+            throw err;
+          },
+        },
+      });
+      assert.strictEqual(resExpired.ok, false);
+      assert.strictEqual(resExpired.reason, 'EXPIRED_DOWNLOAD_AUTHORIZATION');
+
+      const resApiErr = await vdoHelper.getOfficialOriginalDownloadLink('vidBad', '5', {
+        returnDetailed: true,
+        httpClient: {
+          get: async () => {
+            const err = new Error('Bad Request');
+            err.response = { status: 400, data: { message: 'Bad parameters' } };
+            throw err;
+          },
+        },
+      });
+      assert.strictEqual(resApiErr.ok, false);
+      assert.strictEqual(resApiErr.reason, 'PROVIDER_API_ERROR');
+
+      // Ensure ZERO signed query parameters or API secrets leaked into logged warnings
+      assert.ok(loggedWarnings.length >= 4);
+      for (const line of loggedWarnings) {
+        assert.ok(!line.includes(signedQueryToken), `Signed query leaked into log: ${line}`);
+        assert.ok(!line.includes('super-secret-vdo-api-key-never-log'), 'API secret leaked into log');
+      }
+
+      // 8. Preflight does NOT present untrusted export redirect as downloadable, AND worker persists failedItemsPreview on NO_FILES_INCLUDED
+      const suId = new ObjectId();
+      await mockDb.collection(collection.ADMIN_COLLECTION).insertOne({
+        _id: suId,
+        name: 'Vdo Superuser',
+        email: 'vdosu@example.com',
+        role: 'superuser',
+        status: 'active',
+      });
+      const courseId = new ObjectId();
+      const classId = new ObjectId();
+      await mockDb.collection(collection.COURSE_COLLECTION).insertOne({
+        _id: courseId,
+        name: 'Vdo Course',
+        type: 'recording',
+        chapters: [
+          {
+            uniqueCode: 'CH-VDO-FAIL',
+            title: 'Module 16',
+            classes: [
+              { _id: classId, title: 'Chapter 1', order: 1, videoSource: 'vdocipher', videoId: '6e22c3fe1c1d4176b4a709a954d5cea6' },
+            ],
+          },
+        ],
+      });
+
+      const untrustedVdoMock = {
+        inspectDownloadEligibility: async (_vid, opt = {}) => {
+          if (opt.verifyExportLink) {
+            return {
+              eligible: false,
+              reason: 'UNTRUSTED_REDIRECT',
+              diagnostics: { statusCode: 200, redirectHostname: 'untrusted.s3.amazonaws.com', reason: 'UNTRUSTED_REDIRECT', eligible: false },
+            };
+          }
+          return { eligible: true, reason: 'AVAILABLE', fileId: '999', sizeBytes: 1000, ext: '.mp4' };
+        },
+        getVideoDownloadStreamWithDiagnostics: async () => ({
+          stream: null,
+          reason: 'UNTRUSTED_REDIRECT',
+          diagnostics: { statusCode: 200, redirectHostname: 'untrusted.s3.amazonaws.com', reason: 'UNTRUSTED_REDIRECT', eligible: false },
+        }),
+      };
+
+      const preflight = await downloadHelper.buildDownloadPreflight(
+        { scope: 'chapter', courseId: String(courseId), chapterCode: 'CH-VDO-FAIL' },
+        { database: mockDb, headFn: async () => ({ exists: false }), vdoHelper: untrustedVdoMock }
+      );
+      assert.strictEqual(preflight.summary.availableFiles, 0);
+      assert.strictEqual(preflight.summary.unavailableFiles, 1);
+      assert.strictEqual(preflight.unavailableItems[0].reasonCode, 'UNTRUSTED_REDIRECT');
+
+      // Direct createDownloadJob where source passed metadata check (`eligible: true`) but stream open returned UNTRUSTED_REDIRECT
+      // -> verify NO_FILES_INCLUDED persists failedItemsPreview + stats.failedFileCount
+      const createdFailJob = await downloadHelper.createDownloadJob(
+        { scope: 'chapter', courseId: String(courseId), chapterCode: 'CH-VDO-FAIL', actor: { _id: suId, role: 'superuser', name: 'Vdo SU' } },
+        {
+          database: mockDb,
+          headFn: async () => ({ exists: false }),
+          vdoHelper: {
+            inspectDownloadEligibility: async () => ({ eligible: true, reason: 'AVAILABLE', fileId: '999', sizeBytes: 1000, ext: '.mp4' }),
+          },
+        }
+      );
+
+      const workerFailRes = await workerHelper.pollAndProcessNextJob({
+        database: mockDb,
+        headFn: async () => ({ exists: false }),
+        getStreamFn: async () => null,
+        createMultipartFn: () => ({
+          passThrough: new PassThrough(),
+          donePromise: Promise.resolve({}),
+          abort: async () => {},
+          key: 'k',
+        }),
+        deleteArchiveFn: async () => ({ deleted: true }),
+        vdoHelper: untrustedVdoMock,
+      });
+      assert.strictEqual(workerFailRes.status, 'FAILED');
+      const storedFailed = await downloadHelper.getJobForAdmin(createdFailJob.job._id, { _id: suId, role: 'superuser' }, { database: mockDb });
+      assert.strictEqual(storedFailed.status, 'FAILED');
+      assert.strictEqual(storedFailed.failureReason, 'NO_FILES_INCLUDED (UNTRUSTED_REDIRECT)');
+      assert.strictEqual(storedFailed.stats.failedFileCount, 1);
+      assert.strictEqual(storedFailed.failedItemsPreview.length, 1);
+      assert.strictEqual(storedFailed.failedItemsPreview[0].reasonCode, 'UNTRUSTED_REDIRECT');
+      assert.strictEqual(storedFailed.failedItemsPreview[0].redirectHostname, 'untrusted.s3.amazonaws.com');
+    } finally {
+      logger.warn = origWarn;
+      if (prevHosts === undefined) delete process.env.VDOCIPHER_TRUSTED_DOWNLOAD_HOSTS;
+      else process.env.VDOCIPHER_TRUSTED_DOWNLOAD_HOSTS = prevHosts;
+      if (prevSecret === undefined) delete process.env.VDOCIPHER_API_SECRET;
+      else process.env.VDOCIPHER_API_SECRET = prevSecret;
+    }
+  });
 });

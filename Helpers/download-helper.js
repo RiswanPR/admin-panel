@@ -381,6 +381,20 @@ function describeReason(code, provider) {
   switch (code) {
     case 'AVAILABLE':
       return 'Download ready';
+    case 'ORIGINAL_EXPORT_DISABLED':
+      return 'VdoCipher original file export is disabled for this video.';
+    case 'ORIGINAL_FILE_MISSING':
+      return 'Original source video file was not found on VdoCipher.';
+    case 'UNTRUSTED_REDIRECT':
+      return 'Provider download redirect hostname is not in VDOCIPHER_TRUSTED_DOWNLOAD_HOSTS.';
+    case 'MISSING_REDIRECT':
+      return 'Provider export endpoint returned no download redirect URL.';
+    case 'PROVIDER_API_ERROR':
+      return `${provider === 'vdocipher' ? 'VdoCipher' : 'Provider'} export API returned an error.`;
+    case 'EXPIRED_DOWNLOAD_AUTHORIZATION':
+      return 'VdoCipher download authorization expired or credentials rejected (401/403/410).';
+    case 'PROVIDER_STREAM_OPEN_FAILED':
+      return 'Unable to open verified upstream media stream.';
     case 'DRM_PROTECTED_NO_DOWNLOADABLE_ORIGINAL':
       return 'VdoCipher DRM protected — raw original export is disabled by provider.';
     case 'PROVIDER_EXPORT_UNVERIFIED':
@@ -441,6 +455,7 @@ const issueClassAssetDownload = async (
     const resolved = await sourceHelper.resolveClassVideoSource(targetClass, {
       courseType: course.type || 'recording',
       probeProvider: true,
+      verifyExportLink: false,
       headFn,
       vdoHelper,
     });
@@ -489,11 +504,42 @@ const issueClassAssetDownload = async (
       downloadUrl = signed.url;
       expiresInSeconds = signed.expiresIn;
     } else if (resolved.provider === 'vdocipher' && resolved.videoId) {
-      const linkInfo = await vdoHelper.getOfficialOriginalDownloadLink(resolved.videoId, resolved.vdoFileId);
-      if (!linkInfo || !linkInfo.url) {
-        const err = new Error('Official VdoCipher original download link unavailable.');
+      const rawLink = await vdoHelper.getOfficialOriginalDownloadLink(
+        resolved.videoId,
+        resolved.vdoFileId,
+        { returnDetailed: true }
+      );
+      const linkInfo = rawLink && typeof rawLink === 'object' && 'ok' in rawLink
+        ? rawLink
+        : (rawLink && rawLink.url ? { ok: true, ...rawLink } : { ok: false, reason: 'ORIGINAL_EXPORT_DISABLED' });
+
+      if (!linkInfo.ok || !linkInfo.url) {
+        const failReason = linkInfo.reason || 'ORIGINAL_EXPORT_DISABLED';
+        await safeLogDownloadAudit({
+          actor,
+          req,
+          action: 'download.class.asset',
+          entityId: String(targetClass._id),
+          entityName: targetClass.title,
+          status: 'failed',
+          message: `Single class video export failed (${failReason})`,
+          metadata: {
+            adminId: String(actor._id),
+            adminRole: actor.role,
+            courseId: String(course._id),
+            chapterId: String(chapter.uniqueCode),
+            classId: String(targetClass._id),
+            downloadType: 'class_video',
+            requestedFileCount: 1,
+            availableFileCount: 0,
+            failureReason: failReason,
+            providerStatusCode: linkInfo.diagnostics?.statusCode ?? null,
+            redirectHostname: linkInfo.diagnostics?.redirectHostname || null,
+          },
+        });
+        const err = new Error(describeReason(failReason, resolved.provider));
         err.statusCode = 409;
-        err.code = 'DRM_PROTECTED_NO_DOWNLOADABLE_ORIGINAL';
+        err.code = failReason;
         throw err;
       }
       downloadUrl = linkInfo.url;

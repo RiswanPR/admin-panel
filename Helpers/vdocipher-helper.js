@@ -271,130 +271,278 @@ module.exports = {
   /**
    * Inspect official VdoCipher `/files` API for an explicitly downloadable original source file.
    * Never calls OTP playback endpoints and never settles for arbitrary encoded renditions.
+   * When `verifyExportLink` is enabled, also validates `/files/{fileId}` official export link & trusted host.
    *
    * @param {string} videoId - VdoCipher video ID
-   * @returns {Promise<{eligible: boolean, reason: string, fileId?: string, sizeBytes?: number|null, ext?: string, title?: string}>}
+   * @param {object} [opts]
+   * @returns {Promise<{eligible: boolean, reason: string, fileId?: string, sizeBytes?: number|null, ext?: string, diagnostics?: object}>}
    */
-  inspectDownloadEligibility: async (videoId) => {
+  inspectDownloadEligibility: async (videoId, opts = {}) => {
     const cleanId = String(videoId || '').trim();
     if (!cleanId || !/^[a-zA-Z0-9_-]+$/.test(cleanId)) {
-      return { eligible: false, reason: 'INVALID_STORAGE_REFERENCE' };
-    }
-    if (!API_SECRET) {
-      return { eligible: false, reason: 'PROVIDER_EXPORT_UNVERIFIED' };
+      return {
+        eligible: false,
+        reason: 'INVALID_STORAGE_REFERENCE',
+        diagnostics: { reason: 'INVALID_STORAGE_REFERENCE', eligible: false },
+      };
     }
 
+    const secret = getActiveVdoApiSecret();
+    if (!secret) {
+      return {
+        eligible: false,
+        reason: 'PROVIDER_EXPORT_UNVERIFIED',
+        diagnostics: { reason: 'PROVIDER_EXPORT_UNVERIFIED', eligible: false },
+      };
+    }
+
+    const httpClient = opts.httpClient || client;
+    const filesUrl = `${API_URL}/${encodeURIComponent(cleanId)}/files`;
+
     try {
-      const filesUrl = `${API_URL}/${encodeURIComponent(cleanId)}/files`;
-      const filesResponse = await client.get(filesUrl, {
+      const filesResponse = await httpClient.get(filesUrl, {
         timeout: 8000,
         headers: {
-          Authorization: `Apisecret ${API_SECRET}`,
+          Authorization: `Apisecret ${secret}`,
           Accept: 'application/json',
         },
       });
 
-      const files = filesResponse.data;
+      const statusCode = Number(filesResponse?.status) || 200;
+      const files = filesResponse?.data;
       if (!Array.isArray(files) || files.length === 0) {
-        return { eligible: false, reason: 'DRM_PROTECTED_NO_DOWNLOADABLE_ORIGINAL' };
+        const reason = 'ORIGINAL_FILE_MISSING';
+        logger.warn(`VdoCipher files inspection unavailable (videoId=${cleanId}, status=${statusCode}, reason=${reason})`);
+        return {
+          eligible: false,
+          reason,
+          diagnostics: { statusCode, redirectHostname: null, reason, eligible: false },
+        };
       }
 
-      // Strictly require original source file with explicit isDownloadable === true
-      const originalFile = files.find(
-        (f) => f && f.encryption_type === 'original' && f.isDownloadable === true
-      );
-
-      if (!originalFile || !originalFile.id) {
-        return { eligible: false, reason: 'DRM_PROTECTED_NO_DOWNLOADABLE_ORIGINAL' };
+      // Distinguish missing original entry vs disabled export flag vs downloadable original
+      const originalFile = files.find((f) => f && f.encryption_type === 'original');
+      if (!originalFile) {
+        const reason = 'ORIGINAL_FILE_MISSING';
+        logger.warn(`VdoCipher files inspection unavailable (videoId=${cleanId}, status=${statusCode}, reason=${reason})`);
+        return {
+          eligible: false,
+          reason,
+          diagnostics: { statusCode, redirectHostname: null, reason, eligible: false },
+        };
       }
 
-      const rawMime = String(originalFile.mime_type || originalFile.mimetype || '').toLowerCase();
-      let ext = '.mp4';
-      if (rawMime.includes('quicktime')) ext = '.mov';
+      if (originalFile.isDownloadable !== true || !originalFile.id) {
+        const reason = 'ORIGINAL_EXPORT_DISABLED';
+        logger.warn(`VdoCipher files inspection unavailable (videoId=${cleanId}, status=${statusCode}, reason=${reason})`);
+        return {
+          eligible: false,
+          reason,
+          diagnostics: { statusCode, redirectHostname: null, reason, eligible: false },
+        };
+      }
+
+      const sizeBytes = Number.isFinite(Number(originalFile.size)) && Number(originalFile.size) > 0
+        ? Number(originalFile.size)
+        : null;
+      const ext = inferVdoVideoExtension(originalFile);
+
+      if (opts.verifyExportLink) {
+        const linkCheck = await module.exports.getOfficialOriginalDownloadLink(
+          cleanId,
+          String(originalFile.id),
+          {
+            returnDetailed: true,
+            _preflightMeta: { sizeBytes, ext },
+            dnsLookupFn: opts.dnsLookupFn,
+            httpClient,
+          }
+        );
+        if (!linkCheck || !linkCheck.ok) {
+          return {
+            eligible: false,
+            reason: linkCheck?.reason || 'PROVIDER_API_ERROR',
+            diagnostics: linkCheck?.diagnostics || { statusCode: null, redirectHostname: null, reason: 'PROVIDER_API_ERROR', eligible: false },
+          };
+        }
+        return {
+          eligible: true,
+          reason: 'AVAILABLE',
+          fileId: String(originalFile.id),
+          sizeBytes,
+          ext,
+          diagnostics: linkCheck.diagnostics,
+        };
+      }
 
       return {
         eligible: true,
         reason: 'AVAILABLE',
         fileId: String(originalFile.id),
-        sizeBytes: Number.isFinite(Number(originalFile.size)) && Number(originalFile.size) > 0
-          ? Number(originalFile.size)
-          : null,
+        sizeBytes,
         ext,
+        diagnostics: { statusCode, redirectHostname: null, reason: 'AVAILABLE', eligible: true },
       };
     } catch (err) {
-      const status = err.response?.status;
-      if (status === 401 || status === 403 || status === 404) {
-        return { eligible: false, reason: 'DRM_PROTECTED_NO_DOWNLOADABLE_ORIGINAL' };
-      }
-      logger.warn(`VdoCipher inspectDownloadEligibility (${cleanId}): ${err.response?.data?.message || err.message}`);
-      return { eligible: false, reason: 'PROVIDER_TEMPORARILY_UNAVAILABLE' };
+      const statusCode = Number(err.response?.status) || null;
+      const errMsg = err.response?.data?.message || err.message || '';
+      const reason = classifyVdoFilesApiError(statusCode, errMsg);
+      logger.warn(
+        `VdoCipher files inspection failed (videoId=${cleanId}, status=${statusCode ?? 'network'}, reason=${reason})`
+      );
+      return {
+        eligible: false,
+        reason,
+        diagnostics: { statusCode, redirectHostname: null, reason, eligible: false },
+      };
     }
   },
 
   /**
    * Resolve a verified official VdoCipher download redirect URL strictly for `encryption_type === 'original'`
-   * and `isDownloadable === true`. Validates HTTPS + trusted destination host.
+   * and `isDownloadable === true`. Supports both HTTP 200 JSON (`redirect`/`url`/`downloadLink`) and
+   * HTTP 3xx `Location` responses without automatically following unvalidated redirects.
+   * Never logs complete signed URLs, query parameters, or API secrets.
    */
-  getOfficialOriginalDownloadLink: async (videoId, fileIdOverride = null) => {
+  getOfficialOriginalDownloadLink: async (videoId, fileIdOverride = null, opts = {}) => {
     const cleanId = String(videoId || '').trim();
-    if (!cleanId || !API_SECRET) return null;
+    const secret = getActiveVdoApiSecret();
+    const returnDetailed = Boolean(opts.returnDetailed);
+    const failResult = (reason, diagnostics) => (
+      returnDetailed ? { ok: false, reason, diagnostics } : null
+    );
+
+    if (!cleanId || !/^[a-zA-Z0-9_-]+$/.test(cleanId)) {
+      return failResult('INVALID_STORAGE_REFERENCE', { statusCode: null, redirectHostname: null, reason: 'INVALID_STORAGE_REFERENCE', eligible: false });
+    }
+    if (!secret) {
+      return failResult('PROVIDER_EXPORT_UNVERIFIED', { statusCode: null, redirectHostname: null, reason: 'PROVIDER_EXPORT_UNVERIFIED', eligible: false });
+    }
 
     let fileId = fileIdOverride;
-    let sizeBytes = null;
-    let ext = '.mp4';
+    let sizeBytes = opts._preflightMeta?.sizeBytes ?? null;
+    let ext = opts._preflightMeta?.ext || '.mp4';
 
     if (!fileId) {
-      const probe = await module.exports.inspectDownloadEligibility(cleanId);
+      const probe = await module.exports.inspectDownloadEligibility(cleanId, {
+        httpClient: opts.httpClient,
+        dnsLookupFn: opts.dnsLookupFn,
+      });
       if (!probe.eligible || !probe.fileId) {
-        return null;
+        return failResult(probe.reason || 'ORIGINAL_EXPORT_DISABLED', probe.diagnostics || {
+          statusCode: null,
+          redirectHostname: null,
+          reason: probe.reason || 'ORIGINAL_EXPORT_DISABLED',
+          eligible: false,
+        });
       }
       fileId = probe.fileId;
       sizeBytes = probe.sizeBytes;
       ext = probe.ext || '.mp4';
     }
 
+    const httpClient = opts.httpClient || client;
     const fileDetailUrl = `${API_URL}/${encodeURIComponent(cleanId)}/files/${encodeURIComponent(String(fileId))}`;
-    const fileDetailRes = await client.get(fileDetailUrl, {
-      timeout: 8000,
-      headers: {
-        Authorization: `Apisecret ${API_SECRET}`,
-        Accept: 'application/json',
-      },
-    });
 
-    const downloadUrl = fileDetailRes.data?.redirect || fileDetailRes.data?.url;
-    if (!downloadUrl || !(await validateTrustedVdoDownloadUrl(downloadUrl))) {
-      logger.warn(`Rejected untrusted or missing VdoCipher download redirect for ${cleanId}`);
-      return null;
+    let fileDetailRes;
+    try {
+      fileDetailRes = await httpClient.get(fileDetailUrl, {
+        timeout: 8000,
+        maxRedirects: 0,
+        validateStatus: (status) => status >= 200 && status < 400,
+        headers: {
+          Authorization: `Apisecret ${secret}`,
+          Accept: 'application/json',
+        },
+      });
+    } catch (err) {
+      const statusCode = Number(err.response?.status) || null;
+      const errMsg = err.response?.data?.message || err.message || '';
+      const reason = classifyVdoExportLinkError(statusCode, errMsg);
+      logger.warn(
+        `VdoCipher original link request failed (videoId=${cleanId}, status=${statusCode ?? 'network'}, redirectHost=none, reason=${reason})`
+      );
+      return failResult(reason, { statusCode, redirectHostname: null, reason, eligible: false });
     }
 
-    return { url: downloadUrl, fileId, sizeBytes, ext };
+    const statusCode = Number(fileDetailRes?.status) || null;
+    const locationHeader = fileDetailRes?.headers?.location || fileDetailRes?.headers?.Location || null;
+    const bodyObj = (fileDetailRes?.data && typeof fileDetailRes.data === 'object') ? fileDetailRes.data : {};
+    const downloadUrl = String(
+      locationHeader || bodyObj.redirect || bodyObj.url || bodyObj.downloadLink || ''
+    ).trim();
+    const redirectHostname = extractRedirectHostnameSafe(downloadUrl);
+
+    if (!downloadUrl) {
+      const reason = 'MISSING_REDIRECT';
+      logger.warn(
+        `VdoCipher original export missing redirect (videoId=${cleanId}, status=${statusCode ?? 'none'}, redirectHost=none, reason=${reason})`
+      );
+      return failResult(reason, { statusCode, redirectHostname: null, reason, eligible: false });
+    }
+
+    const isTrusted = await validateTrustedVdoDownloadUrl(downloadUrl, { dnsLookupFn: opts.dnsLookupFn });
+    if (!isTrusted) {
+      const reason = 'UNTRUSTED_REDIRECT';
+      logger.warn(
+        `Rejected untrusted VdoCipher download redirect (videoId=${cleanId}, status=${statusCode ?? 'none'}, redirectHost=${redirectHostname || 'invalid'}, reason=${reason})`
+      );
+      return failResult(reason, { statusCode, redirectHostname, reason, eligible: false });
+    }
+
+    const diagnostics = {
+      statusCode,
+      redirectHostname,
+      reason: 'AVAILABLE',
+      eligible: true,
+    };
+
+    if (returnDetailed) {
+      return { ok: true, url: downloadUrl, fileId, sizeBytes, ext, diagnostics };
+    }
+    return { url: downloadUrl, fileId, sizeBytes, ext, diagnostics };
   },
 
   /**
-   * Get an official original downloadable video stream from VdoCipher.
-   * Uses ONLY `/api/videos/{videoId}/files` for `encryption_type === 'original' && isDownloadable === true`.
-   * Does not call OTP endpoints and never forwards VdoCipher credentials to the redirect target.
-   *
-   * @param {string} videoId - VdoCipher video ID
-   * @returns {Promise<{stream: Readable, contentType: string, contentLength: number|null}|null>}
+   * Get an official original downloadable video stream with structured error diagnostics.
+   * Never calls OTP endpoints, never forwards VdoCipher credentials to redirect targets,
+   * and never logs complete signed URLs or sensitive query parameters.
    */
-  getVideoDownloadStream: async (videoId, opts = {}) => {
+  getVideoDownloadStreamWithDiagnostics: async (videoId, opts = {}) => {
+    const cleanId = String(videoId || '').trim();
     try {
-      const linkInfo = await module.exports.getOfficialOriginalDownloadLink(videoId);
-      if (!linkInfo || !linkInfo.url) {
-        return null;
+      const linkInfo = await module.exports.getOfficialOriginalDownloadLink(cleanId, opts.fileIdOverride || null, {
+        returnDetailed: true,
+        dnsLookupFn: opts.dnsLookupFn,
+        httpClient: opts.httpClient,
+      });
+
+      if (!linkInfo || !linkInfo.ok || !linkInfo.url) {
+        return {
+          stream: null,
+          reason: linkInfo?.reason || 'PROVIDER_API_ERROR',
+          diagnostics: linkInfo?.diagnostics || { statusCode: null, redirectHostname: null, reason: 'PROVIDER_API_ERROR', eligible: false },
+        };
       }
 
       const dnsLookupFn = opts.dnsLookupFn;
+      const downloadHostname = extractRedirectHostnameSafe(linkInfo.url);
       if (!(await validateTrustedVdoDownloadUrl(linkInfo.url, { dnsLookupFn }))) {
-        throw new Error('Untrusted VdoCipher download origin rejected');
+        logger.warn(
+          `Rejected untrusted VdoCipher stream host (videoId=${cleanId}, status=${linkInfo.diagnostics?.statusCode ?? 'none'}, redirectHost=${downloadHostname || 'invalid'}, reason=UNTRUSTED_REDIRECT)`
+        );
+        return {
+          stream: null,
+          reason: 'UNTRUSTED_REDIRECT',
+          diagnostics: { statusCode: linkInfo.diagnostics?.statusCode ?? null, redirectHostname: downloadHostname, reason: 'UNTRUSTED_REDIRECT', eligible: false },
+        };
       }
 
       const pinnedAgent = createPinnedSsrfAgent({ dnsLookupFn });
+      const streamClient = opts.streamHttpClient || axios;
 
       // Stream from validated HTTPS VdoCipher origin using DNS-pinned SSRF agent without forwarding provider credentials
-      const dlResponse = await axios.get(linkInfo.url, {
+      const dlResponse = await streamClient.get(linkInfo.url, {
         responseType: 'stream',
         timeout: 0,
         maxRedirects: 2,
@@ -404,7 +552,9 @@ module.exports = {
           const nextHost = String(options.hostname || '').toLowerCase();
           const nextPath = String(options.path || '/');
           if (nextProto !== 'https:' || !isTrustedVdoDownloadHost(nextHost, nextPath)) {
-            throw new Error('Untrusted redirect host blocked');
+            const err = new Error('Untrusted redirect host blocked');
+            err.code = 'UNTRUSTED_REDIRECT';
+            throw err;
           }
           if (options.headers) {
             delete options.headers.Authorization;
@@ -421,24 +571,63 @@ module.exports = {
       const connectedRemoteIp = dlResponse?.request?.socket?.remoteAddress;
       if (connectedRemoteIp && isPrivateOrDisallowedIp(connectedRemoteIp)) {
         try { dlResponse.data?.destroy?.(); } catch {}
-        throw new Error('Blocked connection to disallowed remote IP');
+        return {
+          stream: null,
+          reason: 'UNTRUSTED_REDIRECT',
+          diagnostics: { statusCode: dlResponse.status ?? null, redirectHostname: downloadHostname, reason: 'UNTRUSTED_REDIRECT', eligible: false },
+        };
       }
       if (resolvedFinalUrl && !(await validateTrustedVdoDownloadUrl(resolvedFinalUrl, { dnsLookupFn }))) {
+        const finalHost = extractRedirectHostnameSafe(resolvedFinalUrl);
         try { dlResponse.data?.destroy?.(); } catch {}
-        throw new Error('Untrusted final redirect destination blocked');
+        return {
+          stream: null,
+          reason: 'UNTRUSTED_REDIRECT',
+          diagnostics: { statusCode: dlResponse.status ?? null, redirectHostname: finalHost, reason: 'UNTRUSTED_REDIRECT', eligible: false },
+        };
       }
 
       return {
         stream: dlResponse.data,
-        contentType: dlResponse.headers['content-type'] || 'video/mp4',
-        contentLength: Number.isFinite(Number(dlResponse.headers['content-length']))
+        contentType: dlResponse.headers?.['content-type'] || 'video/mp4',
+        contentLength: Number.isFinite(Number(dlResponse.headers?.['content-length']))
           ? Number(dlResponse.headers['content-length'])
           : linkInfo.sizeBytes || null,
+        ext: linkInfo.ext || '.mp4',
+        diagnostics: linkInfo.diagnostics,
       };
     } catch (err) {
-      logger.warn(`VdoCipher download stream skipped (${videoId}): ${err.response?.data?.message || err.message}`);
-      return null;
+      const httpStatus = Number(err.response?.status) || null;
+      let reason = err.code === 'UNTRUSTED_REDIRECT' ? 'UNTRUSTED_REDIRECT' : 'PROVIDER_API_ERROR';
+      if (httpStatus === 401 || httpStatus === 403 || httpStatus === 410) {
+        reason = 'EXPIRED_DOWNLOAD_AUTHORIZATION';
+      } else if (httpStatus === 404) {
+        reason = 'ORIGINAL_FILE_MISSING';
+      } else if (httpStatus === 429 || (httpStatus >= 500 && httpStatus < 600)) {
+        reason = 'PROVIDER_TEMPORARILY_UNAVAILABLE';
+      }
+      logger.warn(
+        `VdoCipher download stream failed (videoId=${cleanId}, status=${httpStatus ?? 'none'}, reason=${reason})`
+      );
+      return {
+        stream: null,
+        reason,
+        diagnostics: { statusCode: httpStatus, redirectHostname: null, reason, eligible: false },
+      };
     }
+  },
+
+  /**
+   * Backward-compatible stream helper used by existing callers (e.g. course backups).
+   */
+  getVideoDownloadStream: async (videoId, opts = {}) => {
+    const res = await module.exports.getVideoDownloadStreamWithDiagnostics(videoId, opts);
+    if (!res || !res.stream) return null;
+    return {
+      stream: res.stream,
+      contentType: res.contentType,
+      contentLength: res.contentLength,
+    };
   },
 
   isPrivateOrDisallowedIp,
@@ -624,4 +813,60 @@ function createPinnedSsrfAgent({ dnsLookupFn } = {}) {
         .catch((err) => cb(err));
     },
   });
+}
+
+function getActiveVdoApiSecret() {
+  if (process.env.VDOCIPHER_API_SECRET !== undefined) {
+    return String(process.env.VDOCIPHER_API_SECRET || '').trim();
+  }
+  return API_SECRET;
+}
+
+function extractRedirectHostnameSafe(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.hostname ? parsed.hostname.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function inferVdoVideoExtension(fileObj) {
+  const rawMime = String(fileObj?.mime_type || fileObj?.mimetype || '').toLowerCase();
+  const rawFormat = String(fileObj?.format || '').trim().toLowerCase().replace(/^\./, '');
+  const rawName = String(fileObj?.name || '').trim().toLowerCase();
+  if (rawMime.includes('quicktime') || rawFormat === 'mov' || rawName.endsWith('.mov')) return '.mov';
+  if (rawMime.includes('webm') || rawFormat === 'webm' || rawName.endsWith('.webm')) return '.webm';
+  if (rawMime.includes('matroska') || rawFormat === 'mkv' || rawName.endsWith('.mkv')) return '.mkv';
+  if (rawMime.includes('avi') || rawFormat === 'avi' || rawName.endsWith('.avi')) return '.avi';
+  return '.mp4';
+}
+
+function classifyVdoFilesApiError(statusCode, errMsg = '') {
+  const msg = String(errMsg || '').toLowerCase();
+  if (statusCode === 404) return 'ORIGINAL_FILE_MISSING';
+  if (statusCode === 410) return 'EXPIRED_DOWNLOAD_AUTHORIZATION';
+  if (statusCode === 401 || statusCode === 403) {
+    if (msg.includes('download') || msg.includes('export') || msg.includes('disabled')) {
+      return 'ORIGINAL_EXPORT_DISABLED';
+    }
+    return 'EXPIRED_DOWNLOAD_AUTHORIZATION';
+  }
+  if (statusCode === 429 || (statusCode >= 500 && statusCode < 600)) return 'PROVIDER_TEMPORARILY_UNAVAILABLE';
+  return statusCode ? 'PROVIDER_API_ERROR' : 'PROVIDER_TEMPORARILY_UNAVAILABLE';
+}
+
+function classifyVdoExportLinkError(statusCode, errMsg = '') {
+  const msg = String(errMsg || '').toLowerCase();
+  if (statusCode === 404) return 'ORIGINAL_FILE_MISSING';
+  if (statusCode === 410) return 'EXPIRED_DOWNLOAD_AUTHORIZATION';
+  if (statusCode === 401 || statusCode === 403) {
+    if (msg.includes('download') || msg.includes('export') || msg.includes('disabled')) {
+      return 'ORIGINAL_EXPORT_DISABLED';
+    }
+    return 'EXPIRED_DOWNLOAD_AUTHORIZATION';
+  }
+  if (statusCode === 429 || (statusCode >= 500 && statusCode < 600)) return 'PROVIDER_TEMPORARILY_UNAVAILABLE';
+  return statusCode ? 'PROVIDER_API_ERROR' : 'PROVIDER_TEMPORARILY_UNAVAILABLE';
 }
