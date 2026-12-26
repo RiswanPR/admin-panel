@@ -1,0 +1,74 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListAuthorizedCourseAndTempArchivePrefixes",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:ListBucketVersions",
+        "s3:ListBucketMultipartUploads"
+      ],
+      "Resource": "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "downloads/temp-archives/*",
+            "class-videos/*",
+            "classes/*",
+            "hls/*",
+            "exercises/*",
+            "course-images/*",
+            "chapter-images/*",
+            "class-thumbnails/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ReadSourceCourseAssetsAndSignDownloads",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion"
+      ],
+      "Resource": [
+        "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME/class-videos/*",
+        "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME/classes/*",
+        "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME/hls/*",
+        "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME/exercises/*",
+        "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME/course-images/*",
+        "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME/chapter-images/*",
+        "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME/class-thumbnails/*",
+        "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME/downloads/temp-archives/*"
+      ]
+    },
+    {
+      "Sid": "ManageTemporaryDownloadArchivesOnly",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts"
+      ],
+      "Resource": "arn:aws:s3:::REPLACE_WITH_BUCKET_NAME/downloads/temp-archives/*"
+    },
+    {
+      "Sid": "OptionalKmsForSseKmsEncryptedBucketObjects",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey",
+        "kms:DescribeKey"
+      ],
+      "Resource": "arn:aws:kms:REPLACE_WITH_AWS_REGION:REPLACE_WITH_ACCOUNT_ID:key/REPLACE_WITH_KMS_KEY_ID",
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": "s3.REPLACE_WITH_AWS_REGION.amazonaws.com"
+        }
+      }
+    }
+  ]
+}

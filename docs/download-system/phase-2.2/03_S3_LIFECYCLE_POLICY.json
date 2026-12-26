@@ -1,0 +1,30 @@
+{
+  "Rules": [
+    {
+      "ID": "superadmin-downloads-temp-archives-expiration",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "downloads/temp-archives/"
+      },
+      "Expiration": {
+        "Days": 2
+      },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 1
+      },
+      "AbortIncompleteMultipartUpload": {
+        "DaysAfterInitiation": 1
+      }
+    },
+    {
+      "ID": "superadmin-downloads-temp-archives-delete-markers",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "downloads/temp-archives/"
+      },
+      "Expiration": {
+        "ExpiredObjectDeleteMarker": true
+      }
+    }
+  ]
+}
